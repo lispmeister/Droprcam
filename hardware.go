@@ -4,30 +4,34 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
-func InitHardware() error {
-	fmt.Println("[+] Initializing hardware...")
+// Dropcam HD (hwver 1 and 2) and Dropcam Pro hwver 3 do not share a sensor
+// or a GPIO map. Pin numbers come from wiki/gpios.md. The Pro VIN mode and
+// bayer pattern come from the on-camera /etc/dropcam/encode-crownroyal.cfg,
+// which selects AMBA_VIDEO_MODE_2304x1296 for the AR0330. Native encode size
+// is the 1920x1080 reported by /etc/dropcam.conf for hwver 3.
+type boardProfile struct {
+	name      string
+	sensorArg string
+	encodeCfg string
+	alsa      string
+	irStrobe  string
+	irDir     string
+	ledYellow string
+	ledBlue   string
+	ledRed    string
+	alsInput  string
+}
 
-	// 1. Run the camera init script
-	cmd := exec.Command("/usr/local/bin/init.sh", "--ov9710")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("[-] Warning: init.sh failed: %v\n", err)
-	}
+var active = hdProfile
 
-	// 2. Load the microcode
-	cmd = exec.Command("/usr/local/bin/load_ucode", "/lib/firmware")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("[-] Warning: load_ucode failed: %v\n", err)
-	}
-
-	// 3. Setup encode.cfg
-	encodeCfg := `vin_mode        = 65524
+var hdProfile = boardProfile{
+	name:      "Dropcam HD",
+	sensorArg: "--ov9710",
+	encodeCfg: `vin_mode        = 65524
 vin_framerate   = 17083750
 vout_type       = 1
 vout_mode       = 65520
@@ -44,12 +48,114 @@ s0_start        = 1
 s1_type         = 0
 s2_type         = 0
 s3_type         = 0
-`
-	if err := os.WriteFile("/tmp/encode.cfg", []byte(encodeCfg), 0644); err != nil {
+`,
+	alsa: `
+		amixer -q sset 'Input Mux',0 'Both Mic'
+		amixer -q sset 'Mic Gain',0 '+20db'
+		amixer -q sset 'Speaker Enable',0 on
+		amixer -q sset 'Speaker Gain',0 '+12.65db'
+		amixer -q sset 'Speaker Mixer SP',0 on
+		amixer -q sset 'ALC',0 on
+	`,
+	irStrobe:  "45",
+	irDir:     "46",
+	ledYellow: "89",
+	ledBlue:   "88",
+	ledRed:    "90",
+	alsInput:  "31",
+}
+
+var proV3Profile = boardProfile{
+	name:      "Dropcam Pro version 3",
+	sensorArg: "--ar0330",
+	encodeCfg: `vin_mode        = 30
+vin_framerate   = 17083750
+vout_type       = 1
+vout_mode       = 65520
+vin_bayer       = 1
+s0_type         = 1
+s0_width        = 1920
+s0_height       = 1080
+s0_brc          = 1
+s0_vbr_min_bps  = 1000000
+s0_vbr_max_bps  = 4000000
+s0_N            = 30
+s0_start        = 1
+s1_type         = 0
+s2_type         = 0
+s3_type         = 0
+`,
+	// WM8974 simple controls. The AK4642 names are not on this codec.
+	// MicP/MicN feed the capture PGA; Aux is left off. Speaker Mixer PCM
+	// and Mono are the playback path used by the stock driver.
+	alsa: `
+		amixer -q sset 'Input PGA MicP',0 on
+		amixer -q sset 'Input PGA MicN',0 on
+		amixer -q sset 'Input PGA Aux',0 off
+		amixer -q sset 'Capture Boost(+20dB)',0 on
+		amixer -q sset 'Capture PGA',0 63
+		amixer -q sset 'ALC Enable',0 on
+		amixer -q sset 'Speaker',0 37
+		amixer -q sset 'Speaker',0 on
+		amixer -q sset 'Speaker Mixer PCM',0 on
+		amixer -q sset 'Speaker Mixer Aux',0 off
+		amixer -q sset 'Mono',0 on
+	`,
+	irStrobe:  "88",
+	irDir:     "89",
+	ledYellow: "45",
+	ledBlue:   "46",
+	ledRed:    "90",
+}
+
+func readHWVersion() string {
+	data, err := os.ReadFile("/mnt/dropcam/hwver")
+	if err != nil {
+		fmt.Printf("[-] Could not read /mnt/dropcam/hwver: %v\n", err)
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func profileFor(version string) boardProfile {
+	switch version {
+	case "3":
+		return proV3Profile
+	case "1", "2":
+		return hdProfile
+	default:
+		if version == "" {
+			fmt.Println("[-] Hardware version unknown. Using the Dropcam HD profile.")
+		} else {
+			fmt.Printf("[-] Hardware version %s has no profile. Using the Dropcam HD profile.\n", version)
+		}
+		return hdProfile
+	}
+}
+
+func InitHardware() error {
+	version := readHWVersion()
+	active = profileFor(version)
+	fmt.Printf("[+] Initializing %s (hwver %s, sensor %s)...\n", active.name, version, active.sensorArg)
+
+	cmd := exec.Command("/usr/local/bin/init.sh", active.sensorArg)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("[-] Warning: init.sh %s failed: %v\n", active.sensorArg, err)
+	}
+
+	cmd = exec.Command("/usr/local/bin/load_ucode", "/lib/firmware")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("[-] Warning: load_ucode failed: %v\n", err)
+	}
+
+	if err := os.WriteFile("/tmp/encode.cfg", []byte(active.encodeCfg), 0644); err != nil {
 		return fmt.Errorf("failed to write encode.cfg: %v", err)
 	}
 
-	// 4. Start mediaserver and image_server
 	exec.Command("killall", "-9", "mediaserver", "image_server", "rtsp_server").Run()
 	time.Sleep(1 * time.Second)
 
@@ -61,49 +167,37 @@ s3_type         = 0
 	imageCmd := exec.Command("/usr/local/bin/image_server")
 	imageCmd.Start()
 
-	// 5. Configure ALSA for AK4642
-	fmt.Println("[+] Configuring ALSA...")
-	
-	alsaScript := `
-		amixer -q sset 'Input Mux',0 'Both Mic'
-		amixer -q sset 'Mic Gain',0 '+20db'
-		amixer -q sset 'Speaker Enable',0 on
-		amixer -q sset 'Speaker Gain',0 '+12.65db'
-		amixer -q sset 'Speaker Mixer SP',0 on
-		amixer -q sset 'ALC',0 on
-	`
-	alsaCmd := exec.Command("sh", "-c", alsaScript)
+	fmt.Printf("[+] Configuring ALSA for %s...\n", active.name)
+	alsaCmd := exec.Command("sh", "-c", active.alsa)
 	alsaCmd.Stdout = os.Stdout
 	alsaCmd.Stderr = os.Stderr
 	if err := alsaCmd.Run(); err != nil {
 		fmt.Printf("[-] Warning: ALSA amixer init failed: %v\n", err)
 	}
 
-	// 6. Export GPIOs
-	exportGPIO("45")
-	exportGPIO("46")
-	exportGPIO("16")
-	exportGPIO("88")
-	exportGPIO("89")
-	exportGPIO("90")
-	exportGPIO("11")
+	configureGPIOs(active)
 
-	setGPIODirection("45", "out")
-	setGPIODirection("46", "out")
-	setGPIODirection("16", "out")
-	setGPIODirection("88", "out")
-	setGPIODirection("89", "out")
-	setGPIODirection("90", "out")
-	setGPIODirection("11", "out")
-	
-	exportGPIO("31")
-	setGPIODirection("31", "in")
-
-	// Set Default State (Day Mode, LED Blue)
 	DisableNightVision()
 	SetStatusLED("blue")
 
 	return nil
+}
+
+func configureGPIOs(p boardProfile) {
+	outputs := []string{"11", "16", p.irStrobe, p.irDir, p.ledYellow, p.ledBlue, p.ledRed}
+	seen := map[string]bool{}
+	for _, pin := range outputs {
+		if pin == "" || seen[pin] {
+			continue
+		}
+		seen[pin] = true
+		exportGPIO(pin)
+		setGPIODirection(pin, "out")
+	}
+	if p.alsInput != "" {
+		exportGPIO(p.alsInput)
+		setGPIODirection(p.alsInput, "in")
+	}
 }
 
 func exportGPIO(pin string) {
@@ -119,45 +213,37 @@ func setGPIOValue(pin, val string) {
 }
 
 func EnableNightVision() {
-	// Filter OUT
-	setGPIOValue("46", "1")
-	setGPIOValue("45", "1")
+	setGPIOValue(active.irDir, "1")
+	setGPIOValue(active.irStrobe, "1")
 	time.Sleep(100 * time.Millisecond)
-	setGPIOValue("45", "0")
-	// IR LEDs ON
+	setGPIOValue(active.irStrobe, "0")
 	setGPIOValue("16", "1")
 	os.WriteFile("/sys/class/backlight/pwm-backlight.0/brightness", []byte("1000"), 0644)
 }
 
 func DisableNightVision() {
-	// Filter IN
-	setGPIOValue("46", "0")
-	setGPIOValue("45", "1")
+	setGPIOValue(active.irDir, "0")
+	setGPIOValue(active.irStrobe, "1")
 	time.Sleep(100 * time.Millisecond)
-	setGPIOValue("45", "0")
-	// IR LEDs OFF
+	setGPIOValue(active.irStrobe, "0")
 	os.WriteFile("/sys/class/backlight/pwm-backlight.0/brightness", []byte("0"), 0644)
 	setGPIOValue("16", "0")
 }
 
 func SetStatusLED(color string) {
-	// Default off
-	setGPIOValue("88", "0")
-	setGPIOValue("89", "0")
-	setGPIOValue("90", "0")
+	setGPIOValue(active.ledBlue, "0")
+	setGPIOValue(active.ledYellow, "0")
+	setGPIOValue(active.ledRed, "0")
 
 	switch color {
 	case "blue":
-		setGPIOValue("88", "1")
+		setGPIOValue(active.ledBlue, "1")
 	case "yellow":
-		setGPIOValue("89", "1")
+		setGPIOValue(active.ledYellow, "1")
 	case "red":
-		setGPIOValue("90", "1")
+		setGPIOValue(active.ledRed, "1")
 	case "white":
-		// For white, 88=0 and 89=0? We saw blue=1(88), yellow=1(89), white=0(88) + 0(89).
-		setGPIOValue("88", "0")
-		setGPIOValue("89", "0")
+		setGPIOValue(active.ledBlue, "0")
+		setGPIOValue(active.ledYellow, "0")
 	}
 }
-
-

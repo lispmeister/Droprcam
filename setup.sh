@@ -6,11 +6,27 @@ echo "    Droprcam Build & Setup Script         "
 echo "=========================================="
 
 GO_VERSION="1.20.14"
-GO_TAR="go${GO_VERSION}.linux-amd64.tar.gz"
+
+# Host toolchain only. The camera target stays linux/arm GOARM=5 below.
+# Go publishes these as linux-amd64 and linux-arm64, which do not match uname -m.
+case "$(uname -m)" in
+    x86_64|amd64)
+        GO_HOST_ARCH="amd64"
+        ;;
+    aarch64|arm64)
+        GO_HOST_ARCH="arm64"
+        ;;
+    *)
+        echo "[!] Unsupported host architecture: $(uname -m)"
+        echo "    Need linux-amd64 or linux-arm64 to run the Go ${GO_VERSION} toolchain."
+        exit 1
+        ;;
+esac
+GO_TAR="go${GO_VERSION}.linux-${GO_HOST_ARCH}.tar.gz"
 
 # 1. Download and extract Go 1.20 (if not already present)
 if [ ! -d ".go1.20" ]; then
-    echo "[+] Downloading Go ${GO_VERSION} (Required for Linux 2.6.38 kernels)..."
+    echo "[+] Downloading Go ${GO_VERSION} linux-${GO_HOST_ARCH} (Required for Linux 2.6.38 kernels)..."
     wget -q "https://go.dev/dl/${GO_TAR}"
     
     echo "[+] Extracting Go..."
