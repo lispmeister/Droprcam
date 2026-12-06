@@ -6,6 +6,8 @@ droprcam_go120
 
 # Downloaded Go Toolchain
 .go1.20/
+.droprcam-servers.json
+/droprcam-servers.conf
 
 # Scratch/tmp
 *.tar.gz

@@ -1,11 +1,23 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 )
+
+func audioCommand(ctx context.Context, program string) *exec.Cmd {
+	args := []string{"-f", "S16_LE", "-r", "16000", "-c", "1"}
+	if active.audioPCMConfig == "" {
+		return exec.CommandContext(ctx, program, args...)
+	}
+	cmd := exec.CommandContext(ctx, program, append(args, "-D", "droprcam", "-t", "raw")...)
+	cmd.Env = append(os.Environ(), "ALSA_CONFIG_PATH="+audioPCMConfigPath)
+	return cmd
+}
 
 type Response struct {
 	Status  string `json:"status"`
@@ -47,7 +59,7 @@ func StartAPI() error {
 		// Pipe the HTTP request body directly to aplay
 		// We expect RAW S16_LE 16kHz audio or similar. 
 		// You might need to adjust the format parameters depending on what the client sends.
-		cmd := exec.Command("aplay", "-f", "S16_LE", "-r", "16000", "-c", "1")
+		cmd := audioCommand(r.Context(), "aplay")
 		cmd.Stdin = r.Body
 		if err := cmd.Run(); err != nil {
 			http.Error(w, fmt.Sprintf("aplay failed: %v", err), http.StatusInternalServerError)
@@ -64,7 +76,7 @@ func StartAPI() error {
 
 		// Bind the command strictly to the HTTP request context.
 		// When the client disconnects, the context cancels and kills arecord automatically!
-		cmd := exec.CommandContext(r.Context(), "arecord", "-f", "S16_LE", "-r", "16000", "-c", "1")
+		cmd := audioCommand(r.Context(), "arecord")
 		cmd.Stdout = w
 		
 		fmt.Println("[+] Client connected to /mic. Streaming audio...")

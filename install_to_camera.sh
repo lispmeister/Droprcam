@@ -42,7 +42,13 @@ if [ -z "$CAM_IP" ]; then
 fi
 
 # Get the host's IP address (used for the python HTTP server)
-HOST_IP=$(ip -o route get to "$CAM_IP" | sed -n 's/.*src \([0-9.]\+\).*/\1/p')
+"$ROOT_DIR/network/setup-host-usb0.sh" --auto
+route=$(ip -4 -o route get to "$CAM_IP")
+if [[ $CAM_IP == 192.168.75.2 && ! $route =~ [[:space:]]dev[[:space:]]usb0[[:space:]].*src[[:space:]]192\.168\.75\.1([[:space:]]|$) ]]; then
+    echo "USB deployment needs a route to $CAM_IP via usb0 from 192.168.75.1. Check the USB cable and camera gadget." >&2
+    exit 1
+fi
+HOST_IP=$(sed -n 's/.*src \([0-9.]\+\).*/\1/p' <<< "$route")
 
 if [ -z "$HOST_IP" ]; then
     echo "[-] Error: Could not determine host IP address."
@@ -70,7 +76,17 @@ cleanup() {
 trap cleanup EXIT
 
 cp "droprcam" "$SERVE_DIR/droprcam"
-cp "$IE_SRC" "$SERVE_DIR/ie_auto.sh"
+"$ROOT_DIR/network/prepare-boot-hook.sh" "$IE_SRC" > "$SERVE_DIR/ie_auto.sh"
+sh -n "$SERVE_DIR/ie_auto.sh"
+boot_sha=$(sha256sum "$SERVE_DIR/ie_auto.sh" | cut -d ' ' -f1)
+python3 "$ROOT_DIR/logging/configure-servers.py" --use-saved > "$SERVE_DIR/droprcam-servers.conf"
+settings_sha=$(sha256sum "$SERVE_DIR/droprcam-servers.conf" | cut -d ' ' -f1)
+cp "$ROOT_DIR/logging/configure-camera-syslog.sh" "$SERVE_DIR/configure-camera-syslog.sh"
+syslog_sha=$(sha256sum "$SERVE_DIR/configure-camera-syslog.sh" | cut -d ' ' -f1)
+cat "$SERVE_DIR/droprcam-servers.conf"
+cp "$ROOT_DIR/logging/S99dropcam-time" "$SERVE_DIR/S99dropcam-time"
+sh -n "$SERVE_DIR/S99dropcam-time"
+time_sha=$(sha256sum "$SERVE_DIR/S99dropcam-time" | cut -d ' ' -f1)
 
 echo "[+] Starting temporary HTTP server on $HOST_IP:8000..."
 python3 -m http.server 8000 --bind "$HOST_IP" --directory "$SERVE_DIR" > /dev/null 2>&1 &
@@ -87,7 +103,7 @@ if ! curl -sf -o /dev/null --max-time 3 "http://$HOST_IP:8000/ie_auto.sh"; then
 fi
 
 echo "[+] Connecting to camera at $CAM_IP via telnet..."
-echo "[+] Transferring binary and boot script. Please wait..."
+echo "[+] Transferring the daemon, boot hook, and NTP service. Please wait..."
 
 # GNU telnet closes the session as soon as stdin hits EOF, and this camera's
 # telnetd then tears the shell down before it runs the line. Hold the fifo
@@ -154,7 +170,17 @@ run_remote "WGET_BOOT_OK" 30 \
 
 # Check the downloaded boot script before replacing the live one.
 run_remote "BOOT_SCRIPT_OK" 15 \
-    "grep -q wpa_supplicant_wrapper /tmp/ie_auto.sh && grep -q 'set power_save off' /tmp/ie_auto.sh && grep -q 'wpa_cli -i wlan0' /tmp/ie_auto.sh && grep -q 'sleep 3600' /tmp/ie_auto.sh && grep -q '/root/droprcam' /tmp/ie_auto.sh"
+    "echo '$boot_sha  /tmp/ie_auto.sh' | sha256sum -c -"
+
+# Stage in the destination directory so replacing an existing time service is atomic.
+run_remote "SETTINGS_INSTALLED_OK" 30 \
+    "wget -O /etc/.droprcam-servers.new http://$HOST_IP:8000/droprcam-servers.conf && echo '$settings_sha  /etc/.droprcam-servers.new' | sha256sum -c - && chmod 644 /etc/.droprcam-servers.new && mv -f /etc/.droprcam-servers.new /etc/droprcam-servers.conf"
+
+run_remote "SYSLOG_CONFIGURED_OK" 30 \
+    "wget -O /tmp/configure-camera-syslog.sh http://$HOST_IP:8000/configure-camera-syslog.sh && echo '$syslog_sha  /tmp/configure-camera-syslog.sh' | sha256sum -c - && sh /tmp/configure-camera-syslog.sh"
+
+run_remote "TIME_INSTALLED_OK" 30 \
+    "wget -O /etc/init.d/.dropcam-time.new http://$HOST_IP:8000/S99dropcam-time && echo '$time_sha  /etc/init.d/.dropcam-time.new' | sha256sum -c - && chmod 755 /etc/init.d/.dropcam-time.new && mv -f /etc/init.d/.dropcam-time.new /etc/init.d/S99dropcam-time"
 
 run_remote "BIN_INSTALLED_OK" 15 \
     "chmod +x /tmp/droprcam && mv /tmp/droprcam /root/droprcam"
@@ -172,7 +198,9 @@ printf '%s\n' "reboot -f" >&3
 echo "[+] Waiting for camera to reboot and start Droprcam..."
 rebooted=0
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    if ! kill -0 "$TELNET_PID" 2>/dev/null; then
+    # A forced reboot can leave the host's old telnet TCP session half-open.
+    # Check whether a new connection to telnetd still succeeds.
+    if ! timeout 1 bash -c 'exec 3<>/dev/tcp/"$1"/23' _ "$CAM_IP" 2>/dev/null; then
         rebooted=1
         break
     fi

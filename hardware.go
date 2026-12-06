@@ -14,19 +14,23 @@ import (
 // which selects AMBA_VIDEO_MODE_2304x1296 for the AR0330. Native encode size
 // is the 1920x1080 reported by /etc/dropcam.conf for hwver 3.
 type boardProfile struct {
-	name      string
-	sensorArg string
-	encodeCfg string
-	alsa      string
-	irStrobe  string
-	irDir     string
-	ledYellow string
-	ledBlue   string
-	ledRed    string
-	alsInput  string
+	name           string
+	framedVideo    bool
+	sensorArg      string
+	encodeCfg      string
+	alsa           string
+	audioPCMConfig string
+	irStrobe       string
+	irDir          string
+	ledYellow      string
+	ledBlue        string
+	ledRed         string
+	alsInput       string
 }
 
 var active = hdProfile
+
+const audioPCMConfigPath = "/tmp/droprcam-pcm.conf"
 
 var hdProfile = boardProfile{
 	name:      "Dropcam HD",
@@ -66,8 +70,9 @@ s3_type         = 0
 }
 
 var proV3Profile = boardProfile{
-	name:      "Dropcam Pro version 3",
-	sensorArg: "--ar0330",
+	name:        "Dropcam Pro version 3",
+	framedVideo: true,
+	sensorArg:   "--ar0330",
 	encodeCfg: `vin_mode        = 30
 vin_framerate   = 17083750
 vout_type       = 1
@@ -76,10 +81,10 @@ vin_bayer       = 1
 s0_type         = 1
 s0_width        = 1920
 s0_height       = 1080
-s0_brc          = 1
-s0_vbr_min_bps  = 1000000
-s0_vbr_max_bps  = 4000000
-s0_N            = 30
+s0_enc_fps      = 34167500
+s0_brc          = 0
+s0_cbr_avg_bps  = 1000000
+s0_N            = 15
 s0_start        = 1
 s1_type         = 0
 s2_type         = 0
@@ -101,6 +106,11 @@ s3_type         = 0
 		amixer -q sset 'Speaker Mixer Aux',0 off
 		amixer -q sset 'Mono',0 on
 	`,
+	// Opening the Pro codec at 16 kHz also slows sensor capture. Keep the
+	// hardware at 48 kHz and have ALSA convert the HTTP audio to 16 kHz.
+	audioPCMConfig: `</usr/share/alsa/alsa.conf>
+pcm.droprcam { type plug slave { pcm "hw:0,0" rate 48000 } }
+`,
 	irStrobe:  "88",
 	irDir:     "89",
 	ledYellow: "45",
@@ -138,36 +148,41 @@ func InitHardware() error {
 	active = profileFor(version)
 	fmt.Printf("[+] Initializing %s (hwver %s, sensor %s)...\n", active.name, version, active.sensorArg)
 
-	cmd := exec.Command("/usr/local/bin/init.sh", active.sensorArg)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("[-] Warning: init.sh %s failed: %v\n", active.sensorArg, err)
-	}
-
-	cmd = exec.Command("/usr/local/bin/load_ucode", "/lib/firmware")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Printf("[-] Warning: load_ucode failed: %v\n", err)
+	stopMedia()
+	// init.sh loads the sensor and DSP microcode. These survive a daemon
+	// restart, but the marker in tmpfs disappears on a cold boot.
+	ready, _ := os.ReadFile("/tmp/droprcam-sensor-ready")
+	if string(ready) != active.sensorArg {
+		cmd := exec.Command("/usr/local/bin/init.sh", active.sensorArg)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("initialize %s: %w", active.sensorArg, err)
+		}
+		if err := os.WriteFile("/tmp/droprcam-sensor-ready", []byte(active.sensorArg), 0644); err != nil {
+			return err
+		}
 	}
 
 	if err := os.WriteFile("/tmp/encode.cfg", []byte(active.encodeCfg), 0644); err != nil {
 		return fmt.Errorf("failed to write encode.cfg: %v", err)
 	}
 
-	exec.Command("killall", "-9", "mediaserver", "image_server", "rtsp_server").Run()
-	time.Sleep(1 * time.Second)
-
 	fmt.Println("[+] Starting mediaserver...")
-	mediaCmd := exec.Command("/usr/local/bin/mediaserver", "-a", "-f", "/tmp/encode.cfg")
-	mediaCmd.Start()
-
-	fmt.Println("[+] Starting image_server...")
-	imageCmd := exec.Command("/usr/local/bin/image_server")
-	imageCmd.Start()
+	args := []string{"-a"}
+	if active.framedVideo {
+		args = []string{"-e", "-i", "-t"}
+	}
+	mediaCmd := exec.Command("/usr/local/bin/mediaserver", append(args, "-f", "/tmp/encode.cfg")...)
+	if err := startMedia(mediaCmd, "dropcam-media"); err != nil {
+		return fmt.Errorf("start mediaserver: %w", err)
+	}
 
 	fmt.Printf("[+] Configuring ALSA for %s...\n", active.name)
+	if active.audioPCMConfig != "" {
+		if err := os.WriteFile(audioPCMConfigPath, []byte(active.audioPCMConfig), 0644); err != nil {
+			return fmt.Errorf("write Pro audio configuration: %w", err)
+		}
+	}
 	alsaCmd := exec.Command("sh", "-c", active.alsa)
 	alsaCmd.Stdout = os.Stdout
 	alsaCmd.Stderr = os.Stderr
@@ -181,6 +196,20 @@ func InitHardware() error {
 	SetStatusLED("blue")
 
 	return nil
+}
+
+func stopMedia() {
+	if exec.Command("pidof", "mediaserver").Run() == nil {
+		exec.Command("killall", "-TERM", "mediaserver").Run()
+		for i := 0; i < 20; i++ {
+			if exec.Command("pidof", "mediaserver").Run() != nil {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	// Also clean up workers left behind by a previous interrupted launch.
+	exec.Command("killall", "-9", "mediaserver", "image_server", "rtsp_server", "tcp_stream_server", "encode_server").Run()
 }
 
 func configureGPIOs(p boardProfile) {

@@ -7,6 +7,16 @@ echo "=========================================="
 
 GO_VERSION="1.20.14"
 
+case "${1:-}" in
+    "") python3 logging/configure-servers.py
+        network/setup-host-usb0.sh --auto ;;
+    --build-only) ;;
+    *) echo "Usage: $0 [--build-only]" >&2; exit 2 ;;
+esac
+
+# The network installer ships this init script from the checkout.
+sh -n logging/S99dropcam-time
+
 # Host toolchain only. The camera target stays linux/arm GOARM=5 below.
 # Go publishes these as linux-amd64 and linux-arm64, which do not match uname -m.
 case "$(uname -m)" in
@@ -55,5 +65,5 @@ echo "[+] Build complete!"
 echo "[+] Binary size:"
 ls -lh droprcam
 echo "=========================================="
-echo "Run ./install_to_camera.sh to deploy to the camera!"
+echo "Run ./install_to_camera.sh to deploy the daemon and the camera's NTP service."
 echo "=========================================="

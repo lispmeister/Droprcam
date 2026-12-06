@@ -9,6 +9,13 @@ import (
 )
 
 func main() {
+	if output, err := cameraLog("droprcam"); err == nil {
+		defer output.Close()
+		os.Stdout, os.Stderr = output, output
+		log.SetOutput(output)
+	} else {
+		log.Printf("Could not open syslog output: %v", err)
+	}
 	fmt.Println("======================================")
 	fmt.Println("      Dropcam Connect Replacement     ")
 	fmt.Println("======================================")
@@ -19,11 +26,11 @@ func main() {
 	}
 
 	// 2. Start RTSP Multiplexer in a goroutine
-	go func() {
-		if err := StartStreamMuxer(); err != nil {
-			log.Printf("Stream muxer stopped: %v", err)
-		}
-	}()
+	defer stopMedia()
+	streamFailure := make(chan error, 1)
+	if active.framedVideo {
+		go func() { streamFailure <- StartStreamMuxer() }()
+	}
 
 	// 3. Start HTTP API
 	go func() {
@@ -35,7 +42,11 @@ func main() {
 	// Wait for termination signal
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-	<-c
+	select {
+	case <-c:
+	case err := <-streamFailure:
+		log.Printf("Video stream stopped: %v. Restarting through boot supervisor.", err)
+	}
 
 	fmt.Println("\nShutting down Dropcam Daemon...")
 }

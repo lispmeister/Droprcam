@@ -1,60 +1,35 @@
 # Droprcam
 
-Droprcam is a standalone, lightweight daemon designed to replace the proprietary Nest `/usr/bin/connect` binary on legacy Dropcam HD (and eventually Dropcam Pro) cameras. 
+Droprcam turns a rooted legacy Dropcam into a local IP camera. It serves H.264 video at `rtsp://<camera-ip>/stream1` and provides microphone audio, speaker playback, night vision, and LED controls over HTTP on port 8080. The boot hook starts Droprcam in place of the Nest cloud client.
 
-Instead of relying on the Nest cloud, Droprcam boots the hardware from a raw state, initializes the Ambarella DSP and video pipelines, routes the ALSA audio hardware, and exposes everything locally over standard network protocols. 
+| Camera profile | Sensor and codec | Video |
+|---|---|---|
+| Dropcam Pro, hardware version 3 | AR0330 and WM8974 | 1920×1080 at about 14.5 fps, 1 Mbit/s constant bitrate. Droprcam shares the firmware encoder output across RTSP viewers. |
+| Dropcam HD, hardware versions 1 and 2 | OV9710 and AK4642 | 1280×720 using the stock RTSP server. |
 
-This completely frees the camera, turning it into a standard local IP camera perfect for integration into **Home Assistant**, **Scrypted**, or **HomeKit**.
+Check `cat /mnt/dropcam/hwver` on the camera to identify the board. The Pro v3 profile has been tested with simultaneous USB and Wi-Fi viewers. Use RTSP over TCP for Wi-Fi playback.
 
+## Build and install
 
+Use a Linux amd64 or arm64 host, a camera with working Telnet access, and the patched boot hook in the sibling checkout at `../Dropcam-Rooter/ie_auto.sh`. From the Droprcam repository root, run:
 
-## Plugins (Using this camera as a device on Home Assistant/other)
-- [**Home Assistant**](https://github.com/weegeeday/Droprcam-HACS)
-
-## Features
-
-- **Zero Cloud Dependency:** Runs entirely on the camera's local area network.
-- **Unified Hardware Control:** Initializes the image sensor (OV9710) and configures the Ambarella encoder (`mediaserver`) to expose standard RTSP video locally.
-- **Hardware HTTP API:** Control the physical IR Cut Filter (Night Vision) and Status LEDs directly via REST endpoints.
-- **Audio Routing:** Unmutes and configures the internal AK4642 stereo codec for immediate microphone and speaker access.
-- **Live Microphone Feed:** Streams raw PCM audio straight from the microphone over HTTP for easy ingestion into ffmpeg.
-- **Two-Way Audio:** Pipe raw audio back to the camera's speaker via the HTTP Intercom API.
-- **Tiny Footprint:** Written in Go and compiled specifically for the Ambarella A5s ARM1136J-S (Linux 2.6.38) constraint (Sub-5MB).
-
-## Directory Structure
-
-* `/wiki/` - Documentation, reverse-engineering notes, and API references.
-* `main.go` - The core daemon entrypoint.
-* `hardware.go` - Controls hardware initialization (ALSA, `init.sh`, `mediaserver`) and GPIO mapping.
-* `api.go` - Exposes the hardware over port 8080.
-* `stream.go` - Prepares the network stream endpoints.
-* `setup.sh` - Automated cross-compilation environment script.
-
-## Getting Started
-
-Because the Dropcam uses an aging Linux 2.6.38 kernel, standard Go binaries (1.21+) will crash due to unsupported syscalls, and UPX compression stubs often fail. We must compile this using **Go 1.20** with software floating point enabled.
-
-### 1. Build the Daemon
-Simply run the setup script. It will automatically download the correct Go 1.20 toolchain and compile the binary for you:
-```bash
+```sh
 ./setup.sh
+./install_to_camera.sh
 ```
 
-### 2. Deploy to Camera
-Once built, transfer the `droprcam` binary to your camera (which must be in a rooted state). Due to size constraints, place it on the `/root/` persistent filesystem.
+Setup downloads Go 1.20.14 if needed and cross-compiles for the Ambarella A5s running Linux 2.6.38 with `GOARCH=arm GOARM=5`. It prompts for the NTP server and UDP syslog receiver and remembers your choices. The defaults for this rig are `192.168.1.22` and `192.168.75.1:1514`. For compilation alone, run `./setup.sh --build-only`.
 
-If you are using the [dropcam-rooter](https://github.com/weegeeday/Dropcam-Rooter) exploit, please read the **[Installation HOWTO](wiki/HOWTO.md)** for exact instructions on how to hook the daemon into the boot sequence!
+The installer asks for the camera's Wi-Fi or USB address, deploys the daemon and boot configuration, and reboots the camera. The direct USB link uses `192.168.75.1/24` on the host and `192.168.75.2/24` on the camera. Setup provisions the host profile on systems running NetworkManager. See the [installation and verification guide](wiki/HOWTO.md).
 
-```bash
-# On the camera telnet shell
-cd /root
-# Download binary...
-chmod +x /root/droprcam
+## Use the camera
 
-# Start the daemon manually (if not using the boot wrapper)
-/root/droprcam
+For playback over this rig's direct USB link, run:
+
+```sh
+ffplay -rtsp_transport tcp rtsp://192.168.75.2/stream1
 ```
 
-### 3. Usage & Integration
-*   **Video:** The daemon starts the stock Ambarella encoder. Access the video stream at: `rtsp://<camera_ip>/stream1`
-*   **Audio/Control:** Read the [API Wiki](wiki/api.md) for how to pull the microphone feed and control Night Vision.
+For LAN playback, substitute the camera's Wi-Fi address. Microphone and intercom audio use separate HTTP endpoints. On Pro v3, the hardware stays at 48 kHz while ALSA converts the HTTP audio to 16 kHz mono. See the [HTTP API](wiki/api.md), [audio guide](wiki/audio.md), and [GPIO reference](wiki/gpios.md).
+
+For Home Assistant, see the [Droprcam integration](https://github.com/weegeeday/Droprcam-HACS). For build settings, logging, and stream regression checks, see the [project notes](AGENTS.md).

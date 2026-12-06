@@ -4,7 +4,9 @@
 
 Keep legacy Dropcams usable as local IP cameras without the Nest cloud. The immediate goal is reliable H.264 video at `rtsp://<camera-ip>/stream1` on the **Dropcam Pro hardware version 3**. Preserve the HTTP audio and hardware controls on port 8080 and the separate Dropcam HD profiles. Check `/mnt/dropcam/hwver` before changing sensor or GPIO settings. The Pro v3 uses the AR0330 sensor and WM8974 audio codec.
 
-The last verified deployment runs the logging-enabled daemon with the stock RTSP server. A Pro v3 replacement in `stream.go` that reads frames from the firmware's `tcp_stream_server` has been cross-compiled locally. Playback on the camera is still unverified. Check the running processes and logs before assuming the worktree matches the installed binary.
+The deployed Pro v3 daemon serves `/stream1` from a single connection to the firmware's `tcp_stream_server` on loopback port 2000. It uses the encoder's 90 kHz timestamps. The sensor runs at 29.97 fps and the H.264 stream is 1920×1080 at about 14.5 fps with a 1 Mbit/s constant bitrate. At 1.5 Mbit/s and 29.97 fps, simultaneous USB and Wi-Fi clients could fill the RTSP write queue and lose frames. The Dropcam HD still uses the stock RTSP server. On this rig, `/root/droprcam.pre-video` holds the previous logging-enabled binary.
+
+On the Pro v3, keep the WM8974 hardware PCM at 48 kHz for both `/mic` and `/intercom`. ALSA converts to and from the HTTP format of 16 kHz mono S16_LE. Opening the hardware at 16 kHz switched its clock to 4.096 MHz and slowed native video capture to about 11 fps. Opening it at 48 kHz restored the 12.288 MHz clock and about 30 fps. Include an audio request during video checks to exercise this interaction.
 
 ## Build and deployment
 
@@ -16,7 +18,7 @@ To rebuild with the pinned toolchain already installed:
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 ./.go1.20/bin/go build -ldflags="-s -w" -o droprcam .
 ```
 
-`./install_to_camera.sh` is a deployment operation. It installs the binary at `/root/droprcam`, installs the boot hook from the sibling checkout `../Dropcam-Rooter/ie_auto.sh` at `/mnt/dropcam/ie_auto.sh`, and reboots the camera. Preserve the hook's Wi-Fi recovery, watchdog, and daemon restart loop. Its post-install check reaches port 8080 only. Verify video separately. See [the installation guide](wiki/HOWTO.md) and [the HTTP API](wiki/api.md).
+`./install_to_camera.sh` installs the binary at `/root/droprcam`, the sibling checkout's `../Dropcam-Rooter/ie_auto.sh` at `/mnt/dropcam/ie_auto.sh`, and the NTP service at `/etc/init.d/S99dropcam-time`. It checks the time script's SHA-256 before replacing it and reboots the camera. Preserve the boot hook's Wi-Fi recovery, watchdog, and daemon restart loop. The post-reboot check reaches port 8080. The optional USB syslog receiver is installed separately on the host as described in the installation guide. Verify video and NTP separately. See [the installation guide](wiki/HOWTO.md) and [the HTTP API](wiki/api.md).
 
 ## Network on this rig
 
@@ -25,7 +27,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 ./.go1.20/bin/go build -ldflags="-s 
 | Wi-Fi (`wlan0`) | `192.168.1.78` at last check | `192.168.1.58` at last check | Normal LAN playback. Addresses are DHCP-assigned. |
 | USB Ethernet (`usb0`) | `192.168.75.1/24` | `192.168.75.2/24` | Direct management, isolated video checks, and syslog forwarding. |
 
-The server's persistent NetworkManager profile is `dropcam-usb0`, with no default gateway. Before attributing a dropout to the camera, run `ip route get 192.168.75.2` on the server. Expect `dev usb0 src 192.168.75.1`. A `169.254.x.x` address alone leaves the camera subnet unreachable over USB. Open the camera shell with `telnet 192.168.75.2`.
+`./setup.sh` and `./install_to_camera.sh` provision the server's persistent NetworkManager profile `dropcam-usb0` with no default gateway. Use `./setup.sh --build-only` for cross-compilation alone. The installer preserves a sibling boot hook that already handles USB gadget recovery and adds [the camera USB setup](network/camera-usb0.sh) for older hooks. Before attributing a dropout to the camera, run `ip route get 192.168.75.2` on the server. Expect `dev usb0 src 192.168.75.1`. A `169.254.x.x` address alone leaves the camera subnet unreachable over USB. Open the camera shell with `telnet 192.168.75.2`.
 
 The stock server has closed TCP streams at about 65 seconds while the camera remained reachable over USB. When validating a fix, decode beyond that interval, check that the frame count advances, and look for decoder errors or early EOF. Compare TCP and UDP over USB first, then repeat on Wi-Fi. Record any concurrent viewers. For example, run this on the server:
 
@@ -34,11 +36,13 @@ timeout 160 ffmpeg -nostdin -hide_banner -stats -rtsp_transport tcp \
   -i rtsp://192.168.75.2/stream1 -map 0:v:0 -an -t 120 -f null -
 ```
 
-Check that FFmpeg reaches two minutes of **video time**. It can exit successfully after an early EOF.
+Check that FFmpeg reaches two minutes of **video time**. It can exit successfully after an early EOF. On this rig, TCP over Wi-Fi and USB decoded for two minutes with a second viewer connected. USB UDP also passed. Wi-Fi UDP showed packet loss during a two-viewer run, so use TCP for routine Wi-Fi playback.
 
 ## Logs
 
-On the camera, `/usr/bin/bootstrap.sh` starts BusyBox `syslogd -C128 -S -R 192.168.75.1:1514 -L` and `klogd`. This keeps a local RAM buffer (`logread -f`) and forwards messages over USB. `camera_log.go` routes daemon and native media output through `logger`. Look for `kernel`, `droprcam`, and `dropcam-media` inside the received messages.
+`./setup.sh` prompts for the NTP peer and UDP syslog receiver. The installer deploys these as `NTP_SERVER` and `SYSLOG_SERVER` in `/etc/droprcam-servers.conf`. The rig uses `192.168.1.22` for NTP and `192.168.75.1:1514` for syslog. On the camera, `/usr/bin/bootstrap.sh` starts BusyBox `syslogd` with local RAM buffering (`logread -f`) and remote forwarding, and starts `klogd`. `camera_log.go` routes daemon and native media output through `logger`. Look for `kernel`, `droprcam`, and `dropcam-media` inside the received messages.
+
+The camera keeps UTC. On this rig, [/etc/init.d/S99dropcam-time](logging/S99dropcam-time) starts BusyBox `ntpd` against the local stratum-1 source `192.168.1.22` once the LAN route is available. The NTP callback saves synchronized time to `/dev/rtc0` for the next boot. Check `date -u`, `cat /proc/driver/rtc`, and `pidof ntpd` on the camera. The server journal displays the host's local time by default. To compare it directly with camera UTC, run `journalctl --utc -t dropcam`.
 
 On the server, `dropcam-syslog.socket` listens on UDP `192.168.75.1:1514` and activates `dropcam-syslog.service`. The [receiver and systemd units](logging/) accept records from `192.168.75.2`. Use either view:
 
@@ -47,4 +51,4 @@ journalctl -f -t dropcam               # Live server journal
 sudo tail -F /var/log/dropcam/camera.log  # Persistent archive, follows rotation
 ```
 
-The server journal is volatile. The archive retains one active file and four backups of about 8 MiB each. Use the archive's leading UTC receive timestamp to correlate failures because the camera clock can report 2004. To check forwarding end to end, run `logger -t dropcam-check usb-log-test` in the camera shell and look for the marker in both server views.
+The server journal is volatile. The archive retains one active file and four backups of about 8 MiB each. Use the archive's leading UTC receive timestamp for historical records from before time sync, when the camera reported 2004. To check forwarding end to end, run `logger -t dropcam-check usb-log-test` in the camera shell and look for the marker in both server views.
