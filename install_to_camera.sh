@@ -5,8 +5,8 @@ echo "=========================================="
 echo "    Droprcam Network Installation Script  "
 echo "=========================================="
 
-if [ ! -f "droprcam" ]; then
-    echo "[-] Error: 'droprcam' binary not found!"
+if [[ ! -f droprcam || ! -x build/ssh/dropbearmulti || ! -x build/usb-telnet ]]; then
+    echo "[-] Missing Droprcam, Dropbear, or USB Telnet build output."
     echo "    Please run ./setup.sh to build it first."
     exit 1
 fi
@@ -34,12 +34,8 @@ do
     fi
 done
 
-read -p "Enter your camera's IP address (e.g. 192.168.1.100): " CAM_IP
-
-if [ -z "$CAM_IP" ]; then
-    echo "[-] Error: No camera IP address given."
-    exit 1
-fi
+read -r -p "Camera IP [192.168.75.2 over USB; Wi-Fi only for legacy first installs]: " CAM_IP
+CAM_IP=${CAM_IP:-192.168.75.2}
 
 # Get the host's IP address (used for the python HTTP server)
 "$ROOT_DIR/network/setup-host-usb0.sh" --auto
@@ -57,6 +53,7 @@ fi
 
 SERVE_DIR=$(mktemp -d)
 REMOTE_LOG=$(mktemp)
+ssh_pin=$(mktemp)
 FIFO=$(mktemp -u)
 mkfifo "$FIFO"
 HTTP_PID=""
@@ -70,11 +67,17 @@ cleanup() {
     if [ -n "$HTTP_PID" ]; then
         kill "$HTTP_PID" 2>/dev/null || true
     fi
-    rm -f "$FIFO" "$REMOTE_LOG"
+    rm -f "$FIFO" "$REMOTE_LOG" "$ssh_pin"
     rm -rf "$SERVE_DIR"
 }
 trap cleanup EXIT
 
+pubkey=${DROPRCAM_SSH_PUBKEY:-"$HOME/.ssh/id_ed25519.pub"}
+if [[ -z ${DROPRCAM_SSH_PUBKEY:-} && ! -f $pubkey ]]; then pubkey="$HOME/.ssh/id_rsa.pub"; fi
+DROPRCAM_SSH_PUBKEY="$pubkey" "$ROOT_DIR/ssh/operator-key.sh" > "$SERVE_DIR/operator.pub"
+identity=$pubkey
+if [[ $pubkey == *.pub && -f ${pubkey%.pub} ]]; then identity=${pubkey%.pub}; fi
+cp build/ssh/dropbearmulti build/usb-telnet ssh/install-server.sh "$SERVE_DIR/"
 cp "droprcam" "$SERVE_DIR/droprcam"
 "$ROOT_DIR/network/prepare-boot-hook.sh" "$IE_SRC" > "$SERVE_DIR/ie_auto.sh"
 sh -n "$SERVE_DIR/ie_auto.sh"
@@ -103,7 +106,7 @@ if ! curl -sf -o /dev/null --max-time 3 "http://$HOST_IP:8000/ie_auto.sh"; then
 fi
 
 echo "[+] Connecting to camera at $CAM_IP via telnet..."
-echo "[+] Transferring the daemon, boot hook, and NTP service. Please wait..."
+echo "[+] Transferring Droprcam, Dropbear SSH, USB-only Telnet, boot configuration, and NTP."
 
 # GNU telnet closes the session as soon as stdin hits EOF, and this camera's
 # telnetd then tears the shell down before it runs the line. Hold the fifo
@@ -125,7 +128,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 done
 
 if [ "$prompt_ready" -ne 1 ]; then
-    echo "[-] Error: Camera shell prompt did not appear."
+    echo "[-] Camera Telnet prompt unavailable. On an updated camera, connect over usb0 at 192.168.75.2."
     exit 1
 fi
 
@@ -162,6 +165,38 @@ run_remote() {
     fi
 }
 
+# Use a private RAM directory for provisioning. Verify every file before execution.
+run_remote "SSH_STAGE_OK" 15 'sshstage=$(umask 077; mktemp -d /tmp/droprcam-ssh.XXXXXX)'
+for payload in dropbearmulti operator.pub install-server.sh usb-telnet; do
+    digest=$(sha256sum "$SERVE_DIR/$payload" | cut -d ' ' -f1)
+    run_remote "SSH_FILE_${payload//[^a-zA-Z]/_}_OK" 60 \
+        "cd \"\$sshstage\" && wget -O '$payload' 'http://$HOST_IP:8000/$payload' && echo '$digest  $payload' | sha256sum -c -"
+done
+run_remote "SSH_PREPARED_OK" 60 'chmod 755 "$sshstage/dropbearmulti" && sh "$sshstage/install-server.sh" prepare "$sshstage"'
+# Keep the running listener's inode on a repeat installation. Publish upgrades
+# only after checking the persistent copy against the verified download.
+run_remote "USB_TELNET_INSTALLED_OK" 30 '(
+    src="$sshstage/usb-telnet"
+    dst=/usr/local/bin/usb-telnet
+    if ! cmp -s "$src" "$dst"; then
+        tmp=$(mktemp /usr/local/bin/.usb-telnet.XXXXXX) || exit 1
+        trap '\''rm -f "$tmp"'\'' EXIT
+        cp "$src" "$tmp" &&
+        cmp "$src" "$tmp" &&
+        chmod 755 "$tmp" &&
+        mv -f "$tmp" "$dst"
+    else
+        chmod 755 "$dst"
+    fi
+)'
+# Pin the key from the provisioning channel for the authenticated post-reboot check.
+awk '{sub(/\r$/, "")} /^ssh-ed25519 [A-Za-z0-9+\/=]+ / {print $1, $2}' "$REMOTE_LOG" | tail -1 > "$ssh_pin"
+ssh-keygen -lf "$ssh_pin"
+sed -i "s/^/$CAM_IP /" "$ssh_pin"
+camera_ssh=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8
+    -o UserKnownHostsFile="$ssh_pin" -o GlobalKnownHostsFile=/dev/null -o IdentitiesOnly=yes
+    -i "$identity" "root@$CAM_IP")
+
 run_remote "WGET_BIN_OK" 120 \
     "wget -O /tmp/droprcam http://$HOST_IP:8000/droprcam"
 
@@ -186,7 +221,7 @@ run_remote "BIN_INSTALLED_OK" 15 \
     "chmod +x /tmp/droprcam && mv /tmp/droprcam /root/droprcam"
 
 run_remote "BOOT_INSTALLED_OK" 15 \
-    "if [ ! -f /mnt/dropcam/ie_auto.sh.pre-droprcam ]; then cp /mnt/dropcam/ie_auto.sh /mnt/dropcam/ie_auto.sh.pre-droprcam; fi && mv /tmp/ie_auto.sh /mnt/dropcam/ie_auto.sh && chmod +x /mnt/dropcam/ie_auto.sh"
+    "if [ ! -f /mnt/dropcam/ie_auto.sh.pre-droprcam ]; then cp /mnt/dropcam/ie_auto.sh /mnt/dropcam/ie_auto.sh.pre-droprcam; fi && cp /tmp/ie_auto.sh /mnt/dropcam/.ie_auto.new && chmod 755 /mnt/dropcam/.ie_auto.new && mv -f /mnt/dropcam/.ie_auto.new /mnt/dropcam/ie_auto.sh"
 
 run_remote "DROPRCAM_INSTALL_OK" 20 \
     "sync"
@@ -232,5 +267,22 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 echo ""
+# Only retire the legacy executables after a successful login on the new port 22.
+"${camera_ssh[@]}" 'test "$(id -u)" = 0 && sh -s -- retire && sync && /sbin/dropbear -V' < "$ROOT_DIR/ssh/install-server.sh"
+# The gadget can appear after Wi-Fi on a first installation.
+"${camera_ssh[@]}" 'sh -s' <<'CAMERA'
+for attempt in $(seq 1 30); do
+    listeners=$(netstat -lntp | awk '$4 ~ /:23$/ {sub(/^[0-9]+\//, "", $7); print $4, $7}')
+    case "$listeners" in
+        "192.168.75.2:23 usb-telnet") exit 0 ;;
+        "") sleep 2 ;;
+        *) echo "Unexpected Telnet listener: $listeners" >&2; exit 1 ;;
+    esac
+done
+echo "USB Telnet did not start at 192.168.75.2:23" >&2
+exit 1
+CAMERA
+echo "[✓] Verified usb-telnet is the sole port 23 listener at 192.168.75.2."
+echo "[✓] Verified public-key SSH on $CAM_IP:22 and replaced the legacy Dropbear executables."
 echo "[✓] Installation script finished!"
 echo "[✓] Droprcam is successfully running and the API is reachable!"

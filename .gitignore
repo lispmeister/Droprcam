@@ -1,4 +1,6 @@
 # Compiled binaries
+/build/ssh/
+/build/usb-telnet
 droprcam
 dropcam_daemon
 droprcam_arm5

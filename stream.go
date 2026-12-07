@@ -85,6 +85,17 @@ func readAccessUnit(r io.Reader) ([][]byte, uint32, error) {
 	return nalus, binary.LittleEndian.Uint32(header[4:8]), err
 }
 
+// Pick the RTP timestamp nearest the previous one with the same low 30 bits.
+// The Pro's 90 kHz clock lost a 2^30-tick epoch during the long capture.
+// Adjacent access units (including reordered pictures) are much closer than
+// half that period. Unsigned arithmetic also handles the normal 32-bit RTP wrap.
+func extendEncoderTimestamp(previous, native uint32) uint32 {
+	const period = 1 << 30
+	const half = period / 2
+	delta := (native - previous + half) & (period - 1)
+	return previous + delta - half
+}
+
 func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
@@ -106,6 +117,7 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 	}
 	var sps, pps []byte
 	var stream *gortsplib.ServerStream
+	var rtpTimestamp, previousNative uint32
 	defer func() {
 		f.mu.Lock()
 		f.stream = nil
@@ -145,6 +157,8 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 			if !keyframe || len(sps) == 0 || len(pps) == 0 {
 				continue
 			}
+			rtpTimestamp = timestamp
+			previousNative = timestamp
 			track.SafeSetParams(sps, pps)
 			stream = gortsplib.NewServerStream(server, &description.Session{Medias: []*description.Media{media}})
 			f.mu.Lock()
@@ -162,8 +176,14 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 			return err
 		}
 		now := time.Now()
+		next := extendEncoderTimestamp(rtpTimestamp, timestamp)
+		if next-rtpTimestamp != timestamp-previousNative {
+			log.Printf("Encoder timestamp rollover: native %d -> %d, RTP step %d ticks",
+				previousNative, timestamp, int32(next-rtpTimestamp))
+		}
+		rtpTimestamp, previousNative = next, timestamp
 		for _, p := range packets {
-			p.Timestamp = timestamp
+			p.Timestamp = rtpTimestamp
 			if err := stream.WritePacketRTPWithNTP(media, p, now); err != nil {
 				return err
 			}

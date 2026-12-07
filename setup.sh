@@ -61,9 +61,11 @@ ${GO_BIN} mod tidy
 # Build for ARMv6 with Software Floating Point
 GOOS=linux GOARCH=arm GOARM=5 ${GO_BIN} build -ldflags="-s -w" -o droprcam
 
+ssh/build-dropbear.sh
+
 echo "[+] Build complete!"
 echo "[+] Binary size:"
-ls -lh droprcam
+ls -lh droprcam build/ssh/dropbearmulti build/usb-telnet
 echo "=========================================="
-echo "Run ./install_to_camera.sh to deploy the daemon and the camera's NTP service."
+echo "Run ./install_to_camera.sh to deploy Droprcam, Dropbear SSH, and the NTP service."
 echo "=========================================="

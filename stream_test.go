@@ -44,3 +44,28 @@ func TestPlaybackPath(t *testing.T) {
 		t.Fatalf("unconfigured stream: got %v", res.StatusCode)
 	}
 }
+
+func TestEncoderClockAcrossRollovers(t *testing.T) {
+	const period = 1 << 30
+	const step = 6006 // one frame at the Pro's configured encoder cadence
+	// Cross four native rollovers, including the full RTP rollover.
+	for epoch := uint32(0); epoch < 4; epoch++ {
+		prev := (epoch+1)*period - step + 3
+		next := extendEncoderTimestamp(prev, 3)
+		if next-prev != step || extendEncoderTimestamp(next, 3+step)-next != step {
+			t.Fatalf("epoch %d: unexpected RTP progression from %d to %d", epoch, prev, next)
+		}
+	}
+	for _, delta := range []int32{0, step, -step, 3 * step} {
+		prev := uint32(period + 17)
+		want := prev + uint32(delta)
+		if got := extendEncoderTimestamp(prev, want); got != want {
+			t.Fatalf("timestamp delta %d: got %d, want %d", delta, got, want)
+		}
+	}
+	// The first anomalous two-second sample in the Dec 6 soak.
+	const before = 994407621
+	if got := extendEncoderTimestamp(before, before+3221405652); got-before != 180180 {
+		t.Fatalf("observed clock step produced %d ticks", got-before)
+	}
+}
