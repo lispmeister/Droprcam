@@ -2,7 +2,9 @@
 
 ## Unreleased
 
-Changes since the fork of `weegeeday/Droprcam` at commit `8554eb5`. [Full comparison with the fork point](https://github.com/lispmeister/Droprcam/compare/8554eb50acf92164862da34c5bcd588ec3961848...main)
+## v0.1.0 (2026-12-07)
+
+First release of the fork, based on `weegeeday/Droprcam` at commit `8554eb5`. [Full comparison with the fork point](https://github.com/lispmeister/Droprcam/compare/8554eb50acf92164862da34c5bcd588ec3961848...v0.1.0)
 
 ### Camera and streaming
 
