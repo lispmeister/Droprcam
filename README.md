@@ -1,5 +1,11 @@
 # Droprcam
 
+[![CI](https://github.com/lispmeister/Droprcam/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lispmeister/Droprcam/actions/workflows/tests.yml)
+[![Latest release](https://img.shields.io/github/v/release/lispmeister/Droprcam)](https://github.com/lispmeister/Droprcam/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Go 1.20.14](https://img.shields.io/badge/Go-1.20.14-00ADD8?logo=go&logoColor=white)](setup.sh)
+[![Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog-orange)](CHANGELOG.md)
+
 Droprcam turns a rooted legacy Dropcam into a local IP camera. It serves H.264 video at `rtsp://<camera-ip>/stream1` and provides microphone audio, speaker playback, night vision, and LED controls over HTTP on port 8080. The boot hook starts Droprcam in place of the Nest cloud client.
 
 | Camera profile | Sensor and codec | Video |

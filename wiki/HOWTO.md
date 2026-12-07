@@ -163,3 +163,27 @@ During the run, use `tail -f "$out/events.jsonl"`. Afterward, read `"$out/summar
 For the Pro v3 profile, a pass requires a continuous session with no FFmpeg warnings, timestamp jumps, malformed frame counts or observed daemon starts, at least 98% of the requested media time (with a five-second startup allowance for short runs), and at least 13 decoded frames per wall-clock second. Each sample records raw media time. Backward jumps and forward jumps exceeding the elapsed interval by over five seconds get their own `timestamp_jump` event and contribute zero to decoded duration. Gaps over 90 seconds in otherwise clean USB telemetry make the result inconclusive. Each run uses a new directory.
 
 In the December 6 soak, frames continued while FFmpeg's media time jumped by an extra three 30-bit periods, then moved backward by a full 32-bit RTP period. The Pro publisher now extends the low 30 bits of the native 90 kHz timestamp from one access unit to the next. A 30-bit period lasts about 3 h 19 min. A short playback check exercises the decoder, while the eight-hour run covers repeated native clock rollovers.
+
+## Regression tests
+
+From the repository root, run the Go tests with Go 1.20.14 and the Python tests with Python 3.9 or later. These use a simulated firmware encoder, local RTSP clients, and temporary files. The GitHub Actions regression workflow runs them on every pull request, adds the Go race detector on amd64, and cross-builds the soft-float ARM daemon.
+
+```sh
+./.go1.20/bin/go test -count=1 ./...
+python3 -m unittest discover -s tools -p 'test_*.py' -v
+```
+
+On a Debian or Ubuntu Linux host, the installer and network tests also require `bubblewrap`, `dropbear-bin`, `openssh-client`, `iproute2`, `util-linux`, a C compiler, and root access for disposable namespaces. The installer test uses a temporary camera filesystem and native Dropbear tools. The network test runs the production USB listener on virtual USB and Wi-Fi links, substitutes a marker for its Telnet shell, and uses real SSH logins as routing controls.
+
+```sh
+sudo tests/test-install.sh
+sudo tests/test-usb-network.sh
+```
+
+For the **Pro v3 hardware smoke test**, run the following from the USB-connected host with the camera's SSH key already trusted. It opens two RTSP/TCP viewers for just over two minutes. Run it between soaks so that viewer counts stay comparable.
+
+```sh
+python3 tools/pro-smoke.py --wifi 192.168.1.58 --usb 192.168.75.2
+```
+
+Both viewers must decode 1920×1080 with at least 120 seconds between the first and last picture timestamps and at least 13 frames per wall-clock second. The test reads microphone PCM and posts 100 ms of silence to the intercom while both viewers are active. It fails on decoder warnings, early EOF, repeated or backward picture timestamps after startup, forward timestamp gaps over one second, or a changed daemon or boot identity. Use `--ffmpeg /path/to/ffmpeg` to select the decoder. Keep the 8½-hour soak for longer-term stability.

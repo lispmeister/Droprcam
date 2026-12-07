@@ -137,6 +137,22 @@ def camera_evidence(path, start, end):
             "max_camera_log_gap_seconds": round(max(largest_gap, end - last), 1)}
 
 
+def verdict(stats, media, journal_alive, interrupted):
+    # Allow for initial probing and the final two-second progress interval.
+    if "monitor_error" in stats:
+        return "monitor error"
+    if interrupted:
+        return "stopped"
+    required_media = stats["requested_seconds"] - max(5, 0.02 * stats["requested_seconds"])
+    if (stats["interruptions"] or stats["ffmpeg_warnings"] or stats["daemon_starts_observed"]
+          or stats["invalid_progress"] or stats["timestamp_jumps"]
+          or media < required_media or stats["decoded_fps"] < 13):
+        return "failed"
+    if not journal_alive or not stats["camera_messages"] or stats["max_camera_log_gap_seconds"] > 90:
+        return "inconclusive: USB journal coverage"
+    return "passed"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     local_ffmpeg = Path.home() / ".local/opt/droprcam-ffmpeg/bin/ffmpeg"
@@ -204,19 +220,7 @@ def main():
     media = stats.pop("media_us") / 1e6
     stats["decoded_seconds"] = round(media, 2)
     stats["decoded_fps"] = round(stats["frames"] / max(time.monotonic() - started, 0.001), 2)
-    # Allow for initial probing and the final two-second progress interval.
-    if "monitor_error" in stats:
-        result = "monitor error"
-    elif interrupted:
-        result = "stopped"
-    elif (stats["interruptions"] or stats["ffmpeg_warnings"] or stats["daemon_starts_observed"]
-          or stats["invalid_progress"] or stats["timestamp_jumps"]
-          or media < args.seconds - max(5, 0.02 * args.seconds) or stats["decoded_fps"] < 13):
-        result = "failed"
-    elif not journal_alive or not stats["camera_messages"] or stats["max_camera_log_gap_seconds"] > 90:
-        result = "inconclusive: USB journal coverage"
-    else:
-        result = "passed"
+    result = verdict(stats, media, journal_alive, interrupted)
     stats["result"] = result
     summary = json.dumps(stats, indent=2)
     (args.output / "summary.json").write_text(summary + "\n")

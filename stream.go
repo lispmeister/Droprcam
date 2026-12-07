@@ -96,7 +96,7 @@ func extendEncoderTimestamp(previous, native uint32) uint32 {
 	return previous + delta - half
 }
 
-func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
+func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn, pictureTimeout time.Duration) error {
 	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 		return err
 	}
@@ -127,11 +127,11 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 		}
 	}()
 	start := time.Now()
-	frameDeadline := start.Add(10 * time.Second)
+	frameDeadline := start.Add(pictureTimeout)
 	reader := bufio.NewReaderSize(conn, 32*1024)
 	for {
 		if !time.Now().Before(frameDeadline) {
-			return fmt.Errorf("encoder supplied no playable picture for 10 seconds")
+			return fmt.Errorf("encoder supplied no playable picture for %s", pictureTimeout)
 		}
 		if err := conn.SetReadDeadline(frameDeadline); err != nil {
 			return err
@@ -169,7 +169,7 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn) error {
 		// Metadata may keep arriving after capture stops; only picture data
 		// proves the encoder is advancing.
 		if picture {
-			frameDeadline = time.Now().Add(10 * time.Second)
+			frameDeadline = time.Now().Add(pictureTimeout)
 		}
 		packets, err := enc.Encode(au)
 		if err != nil {
@@ -212,5 +212,5 @@ func StartStreamMuxer() error {
 		return fmt.Errorf("connect to encoder: %w", err)
 	}
 	defer conn.Close()
-	return feed.publish(server, conn)
+	return feed.publish(server, conn, 10*time.Second)
 }
