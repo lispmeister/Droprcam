@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/bluenviron/gortsplib/v4"
 	"github.com/bluenviron/gortsplib/v4/pkg/base"
+	"github.com/bluenviron/gortsplib/v4/pkg/conn"
 	"github.com/pion/rtp"
 )
 
@@ -57,7 +60,12 @@ type streamRig struct {
 
 func newStreamRig(t *testing.T) *streamRig {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	return startStreamRig(t, nil)
+}
+
+func startStreamRig(t *testing.T, configure func(*gortsplib.Server)) *streamRig {
+	t.Helper()
+	ln, err := listenRTSP("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,6 +76,9 @@ func newStreamRig(t *testing.T) *streamRig {
 	}
 	rig.server = &gortsplib.Server{Handler: &rig.feed, RTSPAddress: ln.Addr().String(),
 		Listen: func(string, string) (net.Listener, error) { return ln, nil }}
+	if configure != nil {
+		configure(rig.server)
+	}
 	if err := rig.server.Start(); err != nil {
 		ln.Close()
 		t.Fatal(err)
@@ -126,6 +137,13 @@ func (r *streamRig) unavailable(t *testing.T) {
 func (r *streamRig) viewer(t *testing.T) (*gortsplib.Client, <-chan *rtp.Packet) {
 	t.Helper()
 	c := r.client(t)
+	packets := make(chan *rtp.Packet, 8)
+	r.play(t, c, func(p *rtp.Packet) { packets <- p.Clone() })
+	return c, packets
+}
+
+func (r *streamRig) play(t *testing.T, c *gortsplib.Client, receive func(*rtp.Packet)) {
+	t.Helper()
 	desc, _, err := c.Describe(r.url)
 	if err != nil {
 		t.Fatal(err)
@@ -133,13 +151,11 @@ func (r *streamRig) viewer(t *testing.T) (*gortsplib.Client, <-chan *rtp.Packet)
 	if err = c.SetupAll(desc.BaseURL, desc.Medias); err != nil {
 		t.Fatal(err)
 	}
-	packets := make(chan *rtp.Packet, 8)
 	media := desc.Medias[0]
-	c.OnPacketRTP(media, media.Formats[0], func(p *rtp.Packet) { packets <- p.Clone() })
+	c.OnPacketRTP(media, media.Formats[0], receive)
 	if _, err = c.Play(nil); err != nil {
 		t.Fatal(err)
 	}
-	return c, packets
 }
 
 func expectPicture(t *testing.T, ch <-chan *rtp.Packet, want uint32) {
@@ -248,5 +264,158 @@ func TestTruncatedFrameUnpublishesStream(t *testing.T) {
 			}
 			r.unavailable(t)
 		})
+	}
+}
+
+// Observe the session close while the slow client's read callback is paused.
+type viewerCloseObserver struct {
+	*videoFeed
+	closed chan *rtspViewer
+}
+
+func (h *viewerCloseObserver) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
+	socket := c.Conn.NetConn().(*rtspConn).Conn.(*net.TCPConn)
+	if err := socket.SetWriteBuffer(4096); err != nil {
+		return &base.Response{StatusCode: base.StatusInternalServerError}, err
+	}
+	return h.videoFeed.OnPlay(c)
+}
+
+func (h *viewerCloseObserver) OnSessionClose(c *gortsplib.ServerHandlerOnSessionCloseCtx) {
+	h.videoFeed.OnSessionClose(c)
+	h.closed <- c.Session.UserData().(*rtspViewer)
+}
+
+func TestStalledTCPViewerDoesNotInterruptPeer(t *testing.T) {
+	var logs bytes.Buffer
+	oldLog := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldLog) })
+
+	closed := make(chan *rtspViewer, 4)
+	r := startStreamRig(t, func(s *gortsplib.Server) {
+		s.WriteQueueSize = 8
+		s.WriteTimeout = 500 * time.Millisecond
+		s.Handler = &viewerCloseObserver{s.Handler.(*videoFeed), closed}
+	})
+	in, _ := r.encoder(t, 5*time.Second)
+	sendFrame(t, in, 0, sps, pps, idr)
+	sendFrame(t, in, 1, predicted)
+	tcp := gortsplib.TransportTCP
+	var slowPeer string
+	slow := &gortsplib.Client{Transport: &tcp, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		if err := conn.(*net.TCPConn).SetReadBuffer(4096); err != nil {
+			conn.Close()
+			return nil, err
+		}
+		slowPeer = conn.LocalAddr().String()
+		return conn, nil
+	}}
+	if err := slow.Start(r.url.Scheme, r.url.Host); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(slow.Close)
+	resume := make(chan struct{})
+	t.Cleanup(func() { close(resume) })
+	r.play(t, slow, func(*rtp.Packet) { <-resume })
+	normal, packets := r.viewer(t)
+
+	payload := bytes.Repeat([]byte{0x41}, 1200)
+	var lost *rtspViewer
+	deadline := time.Now().Add(4 * time.Second)
+	for ts := uint32(6006); lost == nil && time.Now().Before(deadline); ts += 6006 {
+		sendFrame(t, in, ts, payload)
+		select {
+		case p := <-packets:
+			if p.Timestamp != ts || !bytes.Equal(p.Payload, payload) {
+				t.Fatalf("healthy viewer lost a picture at timestamp %d", ts)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("healthy viewer stalled")
+		}
+		select {
+		case lost = <-closed:
+		default:
+		}
+	}
+	if lost == nil || lost.peer != slowPeer || lost.queueDrops.Load() == 0 {
+		t.Fatalf("expected queue drops and closure for stalled peer %s, got %+v", slowPeer, lost)
+	}
+	_, reconnected := r.viewer(t)
+	sendFrame(t, in, 500000000, predicted)
+	expectPicture(t, packets, 500000000)
+	expectPicture(t, reconnected, 500000000)
+	normal.Close()
+	var healthy *rtspViewer
+	select {
+	case healthy = <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy viewer session did not close")
+	}
+	if healthy.id == lost.id || healthy.queueDrops.Load() != 0 {
+		t.Fatalf("unexpected healthy viewer totals: id=%d drops=%d", healthy.id, healthy.queueDrops.Load())
+	}
+	r.server.Close() // wait for both connection-close callbacks before reading the log
+	for _, want := range []string{
+		fmt.Sprintf("viewer=%d peer=%s queue_drops_total=1 ", lost.id, slowPeer),
+		fmt.Sprintf("viewer=%d peer=%s closed: queue_drops_total=%d ", lost.id, slowPeer, lost.queueDrops.Load()),
+		"peer=" + slowPeer + " closed: first_write_error=",
+		"i/o timeout",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("missing %q in logs:\n%s", want, logs.String())
+		}
+	}
+}
+
+func TestSeparatePlayConnectionClosesSessionOnEOF(t *testing.T) {
+	closed := make(chan *rtspViewer, 1)
+	r := startStreamRig(t, func(s *gortsplib.Server) {
+		s.Handler = &viewerCloseObserver{s.Handler.(*videoFeed), closed}
+	})
+	in, _ := r.encoder(t, 5*time.Second)
+	sendFrame(t, in, 0, sps, pps, idr)
+	sendFrame(t, in, 1, predicted)
+	control := r.client(t)
+	desc, _, err := control.Describe(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := control.Setup(desc.BaseURL, desc.Medias[0], 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	socket, err := net.DialTimeout("tcp", r.url.Host, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	if err := socket.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	play := conn.NewConn(socket)
+	if err := play.WriteRequest(&base.Request{Method: base.Play, URL: desc.BaseURL,
+		Header: base.Header{"CSeq": {"1"}, "Session": setup.Header["Session"]}}); err != nil {
+		t.Fatal(err)
+	}
+	response, err := play.ReadResponse()
+	if err != nil || response.StatusCode != base.StatusOK {
+		t.Fatalf("PLAY: %v, %v", response, err)
+	}
+
+	// The SETUP connection is still open when the media socket disappears.
+	socket.Close()
+	select {
+	case viewer := <-closed:
+		if viewer.peer != socket.LocalAddr().String() || viewer.tcp.writeErr != nil {
+			t.Fatalf("unexpected close for peer %s: %v", viewer.peer, viewer.tcp.writeErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lost PLAY connection left the session active")
 	}
 }

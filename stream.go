@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v4"
@@ -21,24 +22,9 @@ import (
 // The Pro firmware's tcp_stream_server sends complete encoder access units.
 // Use one local reader for every viewer so RTSP sessions never compete for frames.
 type videoFeed struct {
-	mu                sync.RWMutex
-	stream            *gortsplib.ServerStream
-	writeErrorMu      sync.Mutex
-	lastWriteErrorLog time.Time
-	writeErrors       uint64
-}
-
-// A stalled viewer can drop hundreds of packets a second. Logging each one
-// over USB competes with the encoder for CPU and can stall other viewers.
-func (f *videoFeed) OnStreamWriteError(ctx *gortsplib.ServerHandlerOnStreamWriteErrorCtx) {
-	f.writeErrorMu.Lock()
-	defer f.writeErrorMu.Unlock()
-	f.writeErrors++
-	if time.Since(f.lastWriteErrorLog) >= 5*time.Second {
-		log.Printf("RTSP write errors since last report: %d (latest: %v)", f.writeErrors, ctx.Error)
-		f.lastWriteErrorLog = time.Now()
-		f.writeErrors = 0
-	}
+	mu         sync.RWMutex
+	stream     *gortsplib.ServerStream
+	nextViewer atomic.Uint32
 }
 
 func (f *videoFeed) lookup(path string) (*base.Response, *gortsplib.ServerStream, error) {
@@ -59,10 +45,6 @@ func (f *videoFeed) OnDescribe(c *gortsplib.ServerHandlerOnDescribeCtx) (*base.R
 
 func (f *videoFeed) OnSetup(c *gortsplib.ServerHandlerOnSetupCtx) (*base.Response, *gortsplib.ServerStream, error) {
 	return f.lookup(c.Path)
-}
-
-func (f *videoFeed) OnPlay(c *gortsplib.ServerHandlerOnPlayCtx) (*base.Response, error) {
-	return &base.Response{StatusCode: base.StatusOK}, nil
 }
 
 // The firmware sends a six-byte format descriptor after a four-byte
@@ -193,7 +175,7 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn, pictureTime
 
 func StartStreamMuxer() error {
 	feed := &videoFeed{}
-	server := &gortsplib.Server{Handler: feed, RTSPAddress: ":554", UDPRTPAddress: ":8000", UDPRTCPAddress: ":8001", WriteQueueSize: 1024}
+	server := &gortsplib.Server{Handler: feed, Listen: listenRTSP, RTSPAddress: ":554", UDPRTPAddress: ":8000", UDPRTCPAddress: ":8001", WriteQueueSize: 1024}
 	if err := server.Start(); err != nil {
 		return err
 	}
