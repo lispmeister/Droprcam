@@ -28,7 +28,7 @@ The installer performs these steps.
 * Install the patched `Dropcam-Rooter/ie_auto.sh`. That file still has the `wpa_supplicant` `-W` wrapper, the dummy `connect` bind-mount, and the `wlan0` watchdog. It starts `/root/droprcam` in a separate background loop.
 * Install the USB-only Telnet listener and replace the legacy Telnet startup in the boot hook. The USB setup brings up the Ethernet gadget at `192.168.75.2/24` and retries during the first minute while the firmware initializes its USB setup disk.
 * Save the previous boot script as `/mnt/dropcam/ie_auto.sh.pre-droprcam` the first time.
-* Install the selected endpoints in `/etc/droprcam-servers.conf`. BusyBox NTP synchronizes UTC and updates the hardware clock. The firmware's syslog startup forwards to the selected receiver and keeps the local RAM log.
+* Install the selected endpoints in `/etc/droprcam-servers.conf`. BusyBox NTP synchronizes UTC and updates the hardware clock. The firmware's syslog startup forwards to the selected receiver and keeps only errors and higher priorities in a 4 KiB local RAM log.
 * Install the static Dropbear 2026.94 server and key generator, authorize the selected public key, and print the camera’s Ed25519 host fingerprint.
 * Reboot, verify a root SSH login on port 22 against that identity, then replace the old server and key generator with links to the new executable.
 
@@ -139,7 +139,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now dropcam-syslog.socket
 ```
 
-Run `logger -t dropcam-check usb-log-test` in the camera shell. On the host, use `journalctl --utc -f -t dropcam` for live messages or `sudo tail -F /var/log/dropcam/camera.log` for the rotating archive. On the camera, `logread -f` follows the local RAM log. If you chose a different receiver during setup, check for the test message there.
+Run `logger -t dropcam-check usb-log-test` in the camera shell. On the host, use `journalctl --utc -f -t dropcam` for live messages or `sudo tail -F /var/log/dropcam/camera.log` for the rotating archive. On the camera, `logread -f` shows only errors and higher priorities from the 4 KiB RAM log. If you chose a different receiver during setup, check for the test message there.
 
 ## Eight-hour Wi-Fi stability test
 

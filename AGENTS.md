@@ -4,7 +4,7 @@
 
 Keep legacy Dropcams usable as local IP cameras without the Nest cloud. The immediate goal is reliable H.264 video at `rtsp://<camera-ip>/stream1` on the **Dropcam Pro hardware version 3**. Preserve the HTTP audio and hardware controls on port 8080 and the separate Dropcam HD profiles. Check `/mnt/dropcam/hwver` before changing sensor or GPIO settings. The Pro v3 uses the AR0330 sensor and WM8974 audio codec.
 
-The deployed Pro v3 daemon serves `/stream1` from a single connection to the firmware's `tcp_stream_server` on loopback port 2000. It uses the encoder's 90 kHz timestamps. The sensor runs at 29.97 fps and the H.264 stream is 1920×1080 at about 14.5 fps with a 1 Mbit/s constant bitrate. At 1.5 Mbit/s and 29.97 fps, simultaneous USB and Wi-Fi clients could fill the RTSP write queue and lose frames. The Dropcam HD still uses the stock RTSP server. On this rig, `/root/droprcam.pre-video` holds the previous logging-enabled binary.
+The deployed Pro v3 daemon serves `/stream1` from a single connection to the firmware's `tcp_stream_server` on loopback port 2000. It uses the encoder's 90 kHz timestamps. The sensor runs at 29.97 fps and the H.264 stream is 1920×1080 at about 14.5 fps with a 1 Mbit/s constant bitrate. At 1.5 Mbit/s and 29.97 fps, simultaneous USB and Wi-Fi clients could fill the RTSP write queue and lose frames. The Dropcam HD still uses the stock RTSP server.
 
 On the Pro v3, keep the WM8974 hardware PCM at 48 kHz for both `/mic` and `/intercom`. ALSA converts to and from the HTTP format of 16 kHz mono S16_LE. Opening the hardware at 16 kHz switched its clock to 4.096 MHz and slowed native video capture to about 11 fps. Opening it at 48 kHz restored the 12.288 MHz clock and about 30 fps. Include an audio request during video checks to exercise this interaction.
 
@@ -46,7 +46,7 @@ Check that FFmpeg reaches two minutes of **video time**. It can exit successfull
 
 ## Logs
 
-`./setup.sh` prompts for the NTP peer and UDP syslog receiver. The installer deploys these as `NTP_SERVER` and `SYSLOG_SERVER` in `/etc/droprcam-servers.conf`. The rig uses `192.168.1.22` for NTP and `192.168.75.1:1514` for syslog. On the camera, `/usr/bin/bootstrap.sh` starts BusyBox `syslogd` with local RAM buffering (`logread -f`) and remote forwarding, and starts `klogd`. `camera_log.go` routes daemon and native media output through `logger`. Look for `kernel`, `droprcam`, and `dropcam-media` inside the received messages.
+`./setup.sh` prompts for the NTP peer and UDP syslog receiver. The installer deploys these as `NTP_SERVER` and `SYSLOG_SERVER` in `/etc/droprcam-servers.conf`. The rig uses `192.168.1.22` for NTP and `192.168.75.1:1514` for syslog. On the camera, `/usr/bin/bootstrap.sh` starts BusyBox `syslogd` with full remote forwarding and a 4 KiB local RAM buffer for errors and higher priorities (`logread -f`), and starts `klogd`. `camera_log.go` routes daemon and native media output through `logger`. Look for `kernel`, `droprcam`, and `dropcam-media` inside the received messages.
 
 The camera keeps UTC. On this rig, [/etc/init.d/S99dropcam-time](logging/S99dropcam-time) starts BusyBox `ntpd` against the local stratum-1 source `192.168.1.22` once the LAN route is available. The NTP callback saves synchronized time to `/dev/rtc0` for the next boot. Check `date -u`, `cat /proc/driver/rtc`, and `pidof ntpd` on the camera. The server journal displays the host's local time by default. To compare it directly with camera UTC, run `journalctl --utc -t dropcam`.
 

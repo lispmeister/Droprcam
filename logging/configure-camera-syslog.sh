@@ -9,19 +9,25 @@ cp -p "$bootstrap" "$tmp"
 awk -v target="$target" '
     $1 ~ /^(\/usr)?(\/s?bin\/)?syslogd$/ {
         count++
-        if (!index($0, target)) {
-            # Only edit a simple syslogd invocation. Preserve other flags and comments.
-            comment = ""
-            if (match($0, /[[:space:]]+#/)) {
-                comment = substr($0, RSTART)
-                $0 = substr($0, 1, RSTART-1)
-            }
-            if ($0 ~ /[;&|`$<>\\"]/ || index($0, sprintf("%c", 39))) exit 1
-            gsub(/[[:space:]]+-R[[:space:]]+[^[:space:]]+/, "")
-            if ($0 !~ /[[:space:]]-L([[:space:]]|$)/) $0 = $0 " -L"
-            if ($0 !~ /[[:space:]]-C[0-9]*([[:space:]]|$)/) $0 = $0 " -C128"
-            $0 = $0 " -R " target comment
+        # Parse simple firmware commands and our own quoted receiver expression.
+        comment = ""
+        if (match($0, /[[:space:]]+#/)) {
+            comment = substr($0, RSTART)
+            $0 = substr($0, 1, RSTART-1)
         }
+        pos = index($0, target)
+        if (pos) $0 = substr($0, 1, pos-1) "MANAGED_RECEIVER" substr($0, pos+length(target))
+        if ($0 ~ /[;&|`$<>\\"]/ || index($0, sprintf("%c", 39))) exit 1
+        line = substr($0, 1, index($0, $1)-1) $1
+        for (i=2; i<=NF; i++) {
+            if ($i == "-R" || $i == "-l") {
+                if (++i > NF || $i ~ /^-/) exit 1
+            } else if ($i !~ /^(-C[0-9]*|-L|-l[0-9]+|-R.+)$/) {
+                line = line " " $i
+            }
+        }
+        # BusyBox forwards before applying its local severity threshold.
+        $0 = line " -C4 -l 4 -L -R " target comment
     }
     {print}
     END {if (count != 1) exit 1}
