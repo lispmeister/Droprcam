@@ -7,44 +7,32 @@ hostkey=/mnt/dropcam/dropbear_ed25519_host_key
 auth=/root/.ssh/authorized_keys
 
 case "$1" in
-prepare)
-    stage=$2
-    "$stage/dropbearmulti" dropbear -V
-    mkdir -p /usr/local/bin /root/.ssh
-    chown 0:0 /root/.ssh
-    chmod 700 /root/.ssh
-    exec 9>/root/.ssh/.droprcam-install.lock
-    flock -x 9
-    scratch=$(mktemp -d /usr/local/bin/.droprcam-ssh.XXXXXX)
-    keydir=$(mktemp -d /mnt/dropcam/.droprcam-key.XXXXXX)
-    authdir=$(mktemp -d /root/.ssh/.install.XXXXXX)
-    trap 'rm -rf "$scratch" "$keydir" "$authdir"' EXIT
-    if ! cmp -s "$stage/dropbearmulti" "$server"; then
-        cp "$stage/dropbearmulti" "$scratch/dropbearmulti"
-        chmod 755 "$scratch/dropbearmulti"
-        mv -f "$scratch/dropbearmulti" "$server"
+stage)
+    # Work only in the private download directory. The caller holds the lock.
+    chmod 755 ./dropbearmulti
+    ./dropbearmulti dropbear -V
+    if [ -e "$hostkey" ]; then
+        cp "$hostkey" ./hostkey
+        cmp "$hostkey" ./hostkey
+    else
+        ./dropbearmulti dropbearkey -t ed25519 -f ./hostkey >/dev/null
     fi
-    if [ ! -e "$hostkey" ]; then
-        "$server" dropbearkey -t ed25519 -f "$keydir/key" >/dev/null
-        ln "$keydir/key" "$hostkey" || test -f "$hostkey"
+    ./dropbearmulti dropbearkey -y -f ./hostkey | grep '^ssh-ed25519 '
+    if [ -e "$auth" ]; then
+        cp "$auth" ./authorized_keys
+        cmp "$auth" ./authorized_keys
+    else
+        : > ./authorized_keys
     fi
-    chown 0:0 "$hostkey"
-    chmod 600 "$hostkey"
-    "$server" dropbearkey -y -f "$hostkey" | grep '^ssh-ed25519 '
-    touch "$auth"
-    chown 0:0 "$auth"
-    chmod 600 "$auth"
     # Preserve restrictions on keys already present, and ignore differences in comments.
-    read -r kind blob rest < "$stage/operator.pub"
+    read -r kind blob _ < ./operator.pub
     case "$kind" in ssh-ed25519|ssh-rsa) ;; *) exit 1 ;; esac
     test -n "$blob"
     if ! awk -v kind="$kind" -v blob="$blob" '
         /^[[:space:]]*#/ { next }
         { for (i=1; i<NF; i++) if ($i==kind && $(i+1)==blob) found=1 }
-        END { exit !found }' "$auth"; then
-        cat "$auth" > "$authdir/authorized_keys"
-        printf '\n%s %s\n' "$kind" "$blob" >> "$authdir/authorized_keys"
-        mv -f "$authdir/authorized_keys" "$auth"
+        END { exit !found }' ./authorized_keys; then
+        printf '\n%s %s\n' "$kind" "$blob" >> ./authorized_keys
     fi
     ;;
 retire)

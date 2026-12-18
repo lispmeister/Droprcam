@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Finish the active IR pulse and deassert the strobe before supervised or signal-driven shutdown.
+- Require explicit host interface selection before writing NetworkManager profiles. Revalidate USB routing after reboot.
+- Check complete HD startup blocks before replacing the daemon. Ambiguous custom hooks stop the installation.
+- Synchronize RTSP rollover and recovery tests with actual publisher reads.
+
+- Serialize camera controls and return HTTP 500 on write errors. Pro restores night vision and LED settings across daemon restarts within the same boot.
+- Accept renamed host USB gadgets after checking the route and address. Leave existing working connections alone.
+- Reject ambiguous supervisors and keep rolling back all destinations even when cleanup fails.
+
+- A hardware read failure stops installation and daemon startup. A successful reboot now requires a changed Linux boot ID from `/health`.
+- The Pro installer adds the supervisor when rendering the shared hook. It stages and verifies all downloads, publishes backups atomically and rolls back replacements on a handled failure.
+- Pro streaming detects stalled picture timestamps and listener failures, refreshes H.264 parameters at keyframes and serializes UDP setup only for viewers sharing an IP address. Fatal Pro errors reach the local error log. The soak test flags invalid media timestamps.
+- Pro rejects unsupported LED effects. HD retains white.
+
+- Added `./setup.sh --hd` for a daemon-only build. Both build paths use the committed Go module files.
+- The HD installer now checks for an existing HD startup loop instead of searching the boot hook for any mention of `droprcam`. Earlier shared Dropcam-Rooter hooks mention the daemon inside a Pro-only block that never runs on HD. The installer preserves that block, appends the HD loop once and uses plain `reboot`. It also preserves the earlier unconditional startup block on cameras that already have it.
+- The installer waits for a Telnet prompt and a confirmed hardware probe before making changes. A missing response stops installation. Only hardware version 3 selects Pro v3. Other reported values, including an empty value, use the HD path.
+- The temporary server exposes only staged files on the selected interface. The HD installer checks the downloaded binary size before replacement. Pro v3 verifies the daemon’s SHA-256 and installs key-only SSH, USB-only Telnet, a replacement boot hook, syslog and NTP settings, then uses `reboot -f`.
+- On the HD profile, hardware initialization matches upstream again. The separate `load_ucode` call runs, a failing `init.sh` is only a warning, and `image_server` is started. Syslog logging, the Pro RTSP publisher, and exiting when the publisher fails apply only to the Pro v3.
+- Pro v3 has been tested on hardware. Dropcam HD behavior was checked by comparing the code with upstream and by host tests, not on an HD camera.
+
 ## v0.1.0 (2026-12-07)
 
 First release of the fork, based on `weegeeday/Droprcam` at commit `8554eb5`. [Full comparison with the fork point](https://github.com/lispmeister/Droprcam/compare/8554eb50acf92164862da34c5bcd588ec3961848...v0.1.0)
@@ -37,4 +60,3 @@ First release of the fork, based on `weegeeday/Droprcam` at commit `8554eb5`. [F
 - Added a Pro v3 hardware smoke test that decodes simultaneous USB and Wi-Fi streams while exercising both microphone and intercom. It checks frame progress and verifies that the camera and daemon stayed up. [Regression and hardware tests](wiki/HOWTO.md#regression-tests)
 - Added Go regression tests for encoder framing, timestamp rollover, multiple RTSP viewers, and encoder failure and recovery. Python tests cover boot-hook preparation and monitoring verdicts. Isolated Linux tests exercise SSH provisioning, key preservation, and USB-only Telnet binding and recovery. GitHub Actions runs the host suites, the Go race detector, and an ARM soft-float cross-build on pushes to `main` and on pull requests. [CI workflow](.github/workflows/tests.yml)
 - Updated the README and wiki with board profiles, build and installation steps, SSH keys and root passwords, HTTP controls, audio formats, GPIO assignments, and verification procedures. Added project notes for the camera rig and README badges for CI, releases, license, Go, and the changelog. [Project notes](AGENTS.md) · [HTTP API](wiki/api.md)
-- Documented the stock Linux and DSP interfaces, the three recovered firmware blobs and their SHA-256 hashes, and the location of their backup outside this repository. The upgrade study describes kernel and driver options, component effort estimates, and hardware acceptance tests for a future port. [Linux upgrade study](DROPRCAM-LINUX-UPGRADE.md)

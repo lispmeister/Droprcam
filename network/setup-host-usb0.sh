@@ -2,14 +2,38 @@
 set -euo pipefail
 export LC_ALL=C
 
+# shellcheck source=network/host-usb.sh
+source "$(dirname "$0")/host-usb.sh"
+address=192.168.75.1/24
+camera=192.168.75.2
+if iface=$(verified_usb_route "$camera" "${address%/*}"); then
+    echo "Using existing USB route on $iface."
+    exit 0
+fi
+# A CDC or RNDIS driver can also belong to a phone or another adapter.
+# Never persist changes inferred from the number of attached USB devices.
+iface=${DROPCAM_USB_IFACE:-}
+if [[ -z $iface ]]; then
+    echo "Set DROPCAM_USB_IFACE to select a gadget for NetworkManager setup." >&2
+    if [[ ${1:-} == --auto ]]; then exit 0; fi
+    exit 1
+fi
+if ! usb_gadget "$iface"; then
+    echo "Selected interface is not a USB Ethernet gadget." >&2
+    exit 1
+fi
 if [[ ${1:-} == --auto && $(nmcli -t -f RUNNING general status 2>/dev/null) != running ]]; then
     echo "Skipping the host USB profile because NetworkManager is unavailable."
     exit 0
 fi
-
-profile=dropcam-usb0
-address=192.168.75.1/24
-camera=192.168.75.2
+addresses=$(ip -4 -o addr show)
+if ! usb_isolated "$iface" || ! awk -v dev="$iface" '
+    $3 == "inet" && (($2 == dev && /scope global/) || $4 ~ /^192[.]168[.]75[.]/) {exit 1}
+' <<<"$addresses"; then
+    echo "Refusing to replace an existing address or route on $iface." >&2
+    exit 1
+fi
+profile=dropcam-$iface
 
 nm_write() {
     if (( EUID == 0 )); then
@@ -27,35 +51,35 @@ settings=(connection.autoconnect yes connection.autoconnect-priority 50
           ipv4.never-default yes ipv6.method link-local ipv6.never-default yes)
 changed=false
 if [[ -z $uuid ]]; then
-    nm_write connection add type ethernet ifname usb0 con-name "$profile" "${settings[@]}"
+    nm_write connection add type ethernet ifname "$iface" con-name "$profile" "${settings[@]}"
     uuid=$(nmcli -g connection.uuid connection show id "$profile")
 else
     if [[ $uuid == *$'\n'* || $(nmcli -g connection.type connection show uuid "$uuid") != 802-3-ethernet ]]; then
         echo "Expected a single Ethernet profile named $profile." >&2
         exit 1
     fi
+    if [[ $(nmcli -g connection.interface-name connection show uuid "$uuid") != "$iface" ]]; then
+        echo "Refusing to reassign $profile from another or unspecified interface." >&2
+        exit 1
+    fi
     fields=connection.interface-name,connection.autoconnect,connection.autoconnect-priority,ipv4.method,ipv4.addresses,ipv4.gateway,ipv4.never-default,ipv6.method,ipv6.never-default
     current=$(nmcli -g "$fields" connection show uuid "$uuid")
-    expected=$(printf '%s\n' usb0 yes 50 manual "$address" "" yes link-local yes)
+    expected=$(printf '%s\n' "$iface" yes 50 manual "$address" "" yes link-local yes)
     if [[ $current != "$expected" ]]; then
-        nm_write connection modify uuid "$uuid" connection.interface-name usb0 "${settings[@]}"
+        nm_write connection modify uuid "$uuid" connection.interface-name "$iface" "${settings[@]}"
         changed=true
     fi
 fi
 
-if [[ ! -e /sys/class/net/usb0 ]] || [[ $(nmcli -g WIRED-PROPERTIES.CARRIER device show usb0) != on ]]; then
-    echo "Saved $profile. NetworkManager will activate it when usb0 has carrier."
+if [[ $(nmcli -g WIRED-PROPERTIES.CARRIER device show "$iface") != on ]]; then
+    echo "Saved $profile. NetworkManager will activate it when $iface has carrier."
     exit 0
 fi
 
-usb_route() {
-    ip -4 -o route get "$camera" | grep -E ' dev usb0 .*src 192\.168\.75\.1( |$)'
-}
-
-if [[ $changed == true || $(nmcli -g GENERAL.CON-UUID device show usb0) != "$uuid" ]] || ! usb_route >/dev/null; then
-    nm_write connection up uuid "$uuid" ifname usb0
+if [[ $changed == true || $(nmcli -g GENERAL.CON-UUID device show "$iface") != "$uuid" ]] || ! verified_usb_route "$camera" "${address%/*}" >/dev/null; then
+    nm_write connection up uuid "$uuid" ifname "$iface"
 fi
-if ! usb_route; then
-    echo "Expected a route to $camera on usb0 from 192.168.75.1." >&2
+if ! verified_usb_route "$camera" "${address%/*}"; then
+    echo "Expected a direct route to $camera on $iface from 192.168.75.1." >&2
     exit 1
 fi

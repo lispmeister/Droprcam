@@ -109,6 +109,9 @@ def decode(ffmpeg, camera, deadline, stats, event):
                     else:
                         stats["media_us"] += delta
                     last_pts, last_pts_wall = pts, now
+                elif last_pts is not None or current > 0:
+                    stats["invalid_progress"] += 1
+                    event("invalid_progress", session=stats["sessions"], out_time_us=pts_value)
                 event("sample", session=stats["sessions"], frames=frames, media_us=pts)
         finally:
             stop(proc)

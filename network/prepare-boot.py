@@ -1,5 +1,6 @@
 """Prepare the SSH and USB recovery listeners in the rooted camera's boot hook."""
 import pathlib
+import re
 import sys
 
 text = pathlib.Path(sys.argv[1]).read_text()
@@ -34,4 +35,25 @@ elif not commands:
     text = first + newline + usb_start + "\n" + rest
 elif commands != [usb_start]:
     sys.exit("Unrecognized Telnet startup in boot hook; inspect it before installation")
-sys.stdout.write(text)
+# Only accept the known supervisor as a complete trailing block. Moving
+# commands out of an unknown shell conditional could change model gating.
+supervisor = """if [ "$HWVER" = "3" ] && [ -x /root/droprcam ]; then
+  (
+    while true; do
+      /root/droprcam
+      sleep 5
+    done
+  ) &
+fi
+"""
+legacy_loop = supervisor.replace('[ "$HWVER" = "3" ] && ', "")
+if not re.search(r"^HWVER=.+", text, re.MULTILINE):
+    sys.exit("Missing hardware version detection in boot hook")
+body = text.rstrip()
+for block in (supervisor, legacy_loop):
+    if body.endswith("\n" + block.rstrip()):
+        body = body[:-len(block.rstrip())].rstrip()
+        break
+if any(re.search(r"\bdroprcam\b", line.split("#", 1)[0]) for line in body.splitlines()):
+    sys.exit("Unrecognized or duplicate Droprcam startup in boot hook")
+sys.stdout.write(body + "\n\n" + supervisor)

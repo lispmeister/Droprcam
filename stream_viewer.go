@@ -11,6 +11,7 @@ import (
 
 	"github.com/bluenviron/gortsplib/v4"
 	"github.com/bluenviron/gortsplib/v4/pkg/base"
+	"github.com/bluenviron/gortsplib/v4/pkg/headers"
 	"github.com/bluenviron/gortsplib/v4/pkg/liberrors"
 )
 
@@ -36,11 +37,12 @@ func (l rtspListener) Accept() (net.Conn, error) {
 // frame cannot be followed by another frame on the same TCP byte stream.
 type rtspConn struct {
 	net.Conn
-	writeMu  sync.Mutex
-	once     sync.Once
-	writeErr error
-	closeErr error
-	playing  atomic.Pointer[gortsplib.ServerSession]
+	releaseSetup func() // accessed only on this connection’s request goroutine
+	writeMu      sync.Mutex
+	once         sync.Once
+	writeErr     error
+	closeErr     error
+	playing      atomic.Pointer[gortsplib.ServerSession]
 }
 
 func (c *rtspConn) Write(p []byte) (int, error) {
@@ -174,4 +176,58 @@ func (f *videoFeed) OnSessionClose(c *gortsplib.ServerHandlerOnSessionCloseCtx) 
 		<-v.reportsDone
 	}
 	log.Printf("RTSP viewer=%d peer=%s closed: queue_drops_total=%d reason=%q", v.id, v.peer, drops, rtspCloseReason(c.Error))
+}
+
+// v4.10.6 publishes a UDP reader before its media map is initialized.
+// Only UDP clients at the same address inspect that map for port reuse.
+// Include waiters in refs so two requests can never use different locks.
+type udpSetup struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (f *videoFeed) OnRequest(conn *gortsplib.ServerConn, req *base.Request) {
+	if req.Method != base.Setup {
+		return
+	}
+	var transports headers.Transports
+	if transports.Unmarshal(req.Header["Transport"]) != nil {
+		return
+	}
+	// TCP is always supported. UDP is first when a UDP setup is possible.
+	if len(transports) == 0 || transports[0].Protocol == headers.TransportProtocolTCP {
+		return
+	}
+	c := conn.NetConn().(*rtspConn)
+	peer, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+	f.setupMu.Lock()
+	if f.udpSetups == nil {
+		f.udpSetups = make(map[string]*udpSetup)
+	}
+	guard := f.udpSetups[peer]
+	if guard == nil {
+		guard = &udpSetup{}
+		f.udpSetups[peer] = guard
+	}
+	guard.refs++
+	f.setupMu.Unlock()
+
+	guard.mu.Lock()
+	c.releaseSetup = func() {
+		guard.mu.Unlock()
+		f.setupMu.Lock()
+		guard.refs--
+		if guard.refs == 0 {
+			delete(f.udpSetups, peer)
+		}
+		f.setupMu.Unlock()
+	}
+}
+
+func (f *videoFeed) OnResponse(conn *gortsplib.ServerConn, _ *base.Response) {
+	c := conn.NetConn().(*rtspConn)
+	if c.releaseSetup != nil {
+		c.releaseSetup()
+		c.releaseSetup = nil
+	}
 }

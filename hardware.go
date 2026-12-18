@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -118,13 +121,12 @@ pcm.droprcam { type plug slave { pcm "hw:0,0" rate 48000 } }
 	ledRed:    "90",
 }
 
-func readHWVersion() string {
-	data, err := os.ReadFile("/mnt/dropcam/hwver")
+func readHWVersion(path string) (string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		fmt.Printf("[-] Could not read /mnt/dropcam/hwver: %v\n", err)
-		return ""
+		return "", fmt.Errorf("read hardware version: %w", err)
 	}
-	return strings.TrimSpace(string(data))
+	return strings.TrimSpace(string(data)), nil
 }
 
 func profileFor(version string) boardProfile {
@@ -143,11 +145,90 @@ func profileFor(version string) boardProfile {
 	}
 }
 
-func InitHardware() error {
-	version := readHWVersion()
-	active = profileFor(version)
+func InitHardware(version string) error {
+	if !active.framedVideo {
+		return initHDHardware()
+	}
 	fmt.Printf("[+] Initializing %s (hwver %s, sensor %s)...\n", active.name, version, active.sensorArg)
+	return initProV3Hardware()
+}
 
+// initHDHardware keeps the upstream weegeeday/Droprcam initialization order.
+// It runs on the Dropcam HD (hwver 1 and 2) and on any hwver without a profile.
+func initHDHardware() error {
+	fmt.Println("[+] Initializing hardware...")
+
+	// 1. Run the camera init script
+	cmd := exec.Command("/usr/local/bin/init.sh", active.sensorArg)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("[-] Warning: init.sh failed: %v\n", err)
+	}
+
+	// 2. Load the microcode
+	cmd = exec.Command("/usr/local/bin/load_ucode", "/lib/firmware")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Printf("[-] Warning: load_ucode failed: %v\n", err)
+	}
+
+	// 3. Setup encode.cfg
+	if err := os.WriteFile("/tmp/encode.cfg", []byte(active.encodeCfg), 0644); err != nil {
+		return fmt.Errorf("failed to write encode.cfg: %v", err)
+	}
+
+	// 4. Start mediaserver and image_server
+	exec.Command("killall", "-9", "mediaserver", "image_server", "rtsp_server").Run()
+	time.Sleep(1 * time.Second)
+
+	fmt.Println("[+] Starting mediaserver...")
+	mediaCmd := exec.Command("/usr/local/bin/mediaserver", "-a", "-f", "/tmp/encode.cfg")
+	mediaCmd.Start()
+
+	fmt.Println("[+] Starting image_server...")
+	imageCmd := exec.Command("/usr/local/bin/image_server")
+	imageCmd.Start()
+
+	// 5. Configure ALSA for AK4642
+	fmt.Println("[+] Configuring ALSA...")
+
+	alsaCmd := exec.Command("sh", "-c", active.alsa)
+	alsaCmd.Stdout = os.Stdout
+	alsaCmd.Stderr = os.Stderr
+	if err := alsaCmd.Run(); err != nil {
+		fmt.Printf("[-] Warning: ALSA amixer init failed: %v\n", err)
+	}
+
+	// 6. Export GPIOs
+	exportGPIO("45")
+	exportGPIO("46")
+	exportGPIO("16")
+	exportGPIO("88")
+	exportGPIO("89")
+	exportGPIO("90")
+	exportGPIO("11")
+
+	setGPIODirection("45", "out")
+	setGPIODirection("46", "out")
+	setGPIODirection("16", "out")
+	setGPIODirection("88", "out")
+	setGPIODirection("89", "out")
+	setGPIODirection("90", "out")
+	setGPIODirection("11", "out")
+
+	exportGPIO("31")
+	setGPIODirection("31", "in")
+
+	// Set Default State (Day Mode, LED Blue)
+	controls.initialize()
+
+	return nil
+}
+
+// initProV3Hardware is the Pro v3 initialization added by this fork.
+func initProV3Hardware() error {
 	stopMedia()
 	// init.sh loads the sensor and DSP microcode. These survive a daemon
 	// restart, but the marker in tmpfs disappears on a cold boot.
@@ -167,22 +248,20 @@ func InitHardware() error {
 		return fmt.Errorf("failed to write encode.cfg: %v", err)
 	}
 
-	fmt.Println("[+] Starting mediaserver...")
-	args := []string{"-a"}
-	if active.framedVideo {
-		args = []string{"-e", "-i", "-t"}
-	}
-	mediaCmd := exec.Command("/usr/local/bin/mediaserver", append(args, "-f", "/tmp/encode.cfg")...)
-	if err := startMedia(mediaCmd, "dropcam-media"); err != nil {
-		return fmt.Errorf("start mediaserver: %w", err)
-	}
-
 	fmt.Printf("[+] Configuring ALSA for %s...\n", active.name)
 	if active.audioPCMConfig != "" {
 		if err := os.WriteFile(audioPCMConfigPath, []byte(active.audioPCMConfig), 0644); err != nil {
 			return fmt.Errorf("write Pro audio configuration: %w", err)
 		}
 	}
+
+	fmt.Println("[+] Starting mediaserver...")
+	args := []string{"-e", "-i", "-t"}
+	mediaCmd := exec.Command("/usr/local/bin/mediaserver", append(args, "-f", "/tmp/encode.cfg")...)
+	if err := startMedia(mediaCmd, "dropcam-media"); err != nil {
+		return fmt.Errorf("start mediaserver: %w", err)
+	}
+
 	alsaCmd := exec.Command("sh", "-c", active.alsa)
 	alsaCmd.Stdout = os.Stdout
 	alsaCmd.Stderr = os.Stderr
@@ -192,8 +271,7 @@ func InitHardware() error {
 
 	configureGPIOs(active)
 
-	DisableNightVision()
-	SetStatusLED("blue")
+	controls.initialize()
 
 	return nil
 }
@@ -230,49 +308,13 @@ func configureGPIOs(p boardProfile) {
 }
 
 func exportGPIO(pin string) {
-	os.WriteFile("/sys/class/gpio/export", []byte(pin), 0644)
+	if err := os.WriteFile("/sys/class/gpio/export", []byte(pin), 0644); err != nil && !errors.Is(err, syscall.EBUSY) {
+		log.Printf("GPIO %s export: %v", pin, err)
+	}
 }
 
 func setGPIODirection(pin, dir string) {
-	os.WriteFile(fmt.Sprintf("/sys/class/gpio/gpio%s/direction", pin), []byte(dir), 0644)
-}
-
-func setGPIOValue(pin, val string) {
-	os.WriteFile(fmt.Sprintf("/sys/class/gpio/gpio%s/value", pin), []byte(val), 0644)
-}
-
-func EnableNightVision() {
-	setGPIOValue(active.irDir, "1")
-	setGPIOValue(active.irStrobe, "1")
-	time.Sleep(100 * time.Millisecond)
-	setGPIOValue(active.irStrobe, "0")
-	setGPIOValue("16", "1")
-	os.WriteFile("/sys/class/backlight/pwm-backlight.0/brightness", []byte("1000"), 0644)
-}
-
-func DisableNightVision() {
-	setGPIOValue(active.irDir, "0")
-	setGPIOValue(active.irStrobe, "1")
-	time.Sleep(100 * time.Millisecond)
-	setGPIOValue(active.irStrobe, "0")
-	os.WriteFile("/sys/class/backlight/pwm-backlight.0/brightness", []byte("0"), 0644)
-	setGPIOValue("16", "0")
-}
-
-func SetStatusLED(color string) {
-	setGPIOValue(active.ledBlue, "0")
-	setGPIOValue(active.ledYellow, "0")
-	setGPIOValue(active.ledRed, "0")
-
-	switch color {
-	case "blue":
-		setGPIOValue(active.ledBlue, "1")
-	case "yellow":
-		setGPIOValue(active.ledYellow, "1")
-	case "red":
-		setGPIOValue(active.ledRed, "1")
-	case "white":
-		setGPIOValue(active.ledBlue, "0")
-		setGPIOValue(active.ledYellow, "0")
+	if err := os.WriteFile(fmt.Sprintf("/sys/class/gpio/gpio%s/direction", pin), []byte(dir), 0644); err != nil {
+		log.Printf("GPIO %s direction: %v", pin, err)
 	}
 }

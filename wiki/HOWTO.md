@@ -4,11 +4,17 @@ This guide assumes your camera has already been successfully rooted using the `d
 
 By default, `dropcam-rooter` bind-mounts a dummy script over the stock Nest `connect` binary so the Nest client cannot start. The patched `ie_auto.sh` also wraps `wpa_supplicant` and keeps `wlan0` up. Droprcam starts from its own background loop at the end of that file. Leave the Wi-Fi blocks and the dummy `connect` block alone.
 
-## Automated Installation (Recommended)
+## Dropcam HD installation
+
+Run `./setup.sh --hd` and `./install_to_camera.sh` from the Droprcam checkout. The installer reads the camera hardware version before transferring files. For HD it serves only the daemon, preserves the existing boot hook, adds the HD startup loop if needed, and issues a plain reboot. Existing Telnet and SSH settings remain in effect. Keep the camera on a trusted network.
+
+The remaining installation and remote access instructions apply to hardware version 3 only.
+
+## Automated Pro v3 installation
 
 We have provided a fully automated network installer that handles transferring the binary and patching the boot sequence for you.
 
-1. On a Linux amd64 or arm64 host, open the repository root. The installer expects the patched Wi-Fi, watchdog, and daemon boot hook at `../Dropcam-Rooter/ie_auto.sh`.
+1. On a Linux amd64 or arm64 host, open the repository root. The installer expects the [Dropcam-Rooter hook at 7814ca4](https://github.com/lispmeister/Dropcam-Rooter/blob/7814ca4d1ea9ea0a68e8f2a9ca71e29d9101cc81/ie_auto.sh) at `../Dropcam-Rooter/ie_auto.sh`.
 2. Run `./setup.sh` to choose the camera's time server and log server, prepare USB Ethernet, and build Droprcam and Dropbear. On Debian, install `build-essential gcc-arm-linux-gnueabi curl bzip2 openssh-client` for the SSH build. Enter an IPv4 address or DNS hostname for NTP. For UDP syslog, enter a host with an optional port. A bare host uses port 514. Press Enter to accept the displayed values. The first-run defaults on this rig are `192.168.1.22` and `192.168.75.1:1514`. For compilation alone, use `./setup.sh --build-only`.
 3. Have the matching private key available locally or in your SSH agent for the post-reboot login test. The installer takes the first available public key from `~/.ssh/id_ed25519.pub` and `~/.ssh/id_rsa.pub`. To select another, export `DROPRCAM_SSH_PUBKEY=/path/to/operator.pub`. Use Ed25519 or RSA of at least 2048 bits. Run the installation script
    ```bash
@@ -16,7 +22,7 @@ We have provided a fully automated network installer that handles transferring t
    ```
 4. Press Enter for direct USB installation at `192.168.75.2`. Use this path for repeat installations. If an older rooted camera still presents a USB setup disk and its legacy boot hook exposes Wi-Fi Telnet, its LAN address can be used once to install the USB recovery listener.
 
-On NetworkManager hosts, setup and installation create or update the persistent `dropcam-usb0` Ethernet profile. It autoconnects on `usb0` with `192.168.75.1/24` and no default gateway. You can run setup before plugging in the camera. The helper uses `sudo nmcli` when it needs to change or activate the profile. For other network managers, assign the same address to the host's USB interface before deploying over USB.
+An existing direct USB route with the exact host address `192.168.75.1/24` is reused. The host interface can be renamed. NetworkManager profile changes require `DROPCAM_USB_IFACE` to identify a connected host gadget. Setup leaves existing profiles assigned to other adapters untouched. A selected gadget uses a persistent `dropcam-<interface>` profile without a default gateway. A temporary host address may disappear when the gadget resets. The post-reboot check waits for a verified direct route to return. With other network managers, configure the address before deploying. The installer refuses a default-route interface or an address conflict.
 
 Setup saves your answers in the checkout's ignored `.droprcam-servers.json`. The installer reuses them, or prompts if you skipped setup. To change destinations, rerun setup and install again. The chosen log server must already accept UDP syslog on the selected port.
 
@@ -24,7 +30,7 @@ The installer performs these steps.
 
 * Spin up a temporary local HTTP server.
 * Connect to your camera via Telnet and keep that session open until the transfer finishes.
-* Download the compiled `droprcam` binary into the persistent `/root/` directory.
+* Download all payloads to private RAM storage. Check their SHA-256 digests, prepare the SSH key and syslog configuration, then verify every replacement on its destination filesystem before switching files.
 * Install the patched `Dropcam-Rooter/ie_auto.sh`. That file still has the `wpa_supplicant` `-W` wrapper, the dummy `connect` bind-mount, and the `wlan0` watchdog. It starts `/root/droprcam` in a separate background loop.
 * Install the USB-only Telnet listener and replace the legacy Telnet startup in the boot hook. The USB setup brings up the Ethernet gadget at `192.168.75.2/24` and retries during the first minute while the firmware initializes its USB setup disk.
 * Save the previous boot script as `/mnt/dropcam/ie_auto.sh.pre-droprcam` the first time.
@@ -46,80 +52,21 @@ On another client, compare the SSH prompt with the fingerprint printed during tr
 
 Add the verified public key to the client’s `~/.ssh/known_hosts` as `<camera-ip> ssh-ed25519 <base64-key>`. On this rig the host field can be `192.168.1.58,192.168.75.2`. Remove any obsolete entry for the verified old key. Each camera has its own fingerprint.
 
-## Manual Installation
+## Failed installations
 
-If you prefer to install it manually:
+The installer saves the original boot and syslog scripts under the names `/mnt/dropcam/ie_auto.sh.pre-droprcam` and `/usr/bin/bootstrap.sh.pre-droprcam-syslog`. It keeps temporary links to the old files until the replacements have been written and synced. A failed replacement triggers rollback. This cannot guarantee recovery from power loss or a kernel crash.
 
-1. **Host PC:** Serve the binaries and patched boot hook over USB.
-   ```bash
-   stage=$(mktemp -d)
-   cp droprcam build/ssh/dropbearmulti build/usb-telnet ssh/install-server.sh "$stage/"
-   cp -r logging "$stage/"
-   ssh/operator-key.sh > "$stage/operator.pub"
-   network/prepare-boot-hook.sh ../Dropcam-Rooter/ie_auto.sh > "$stage/ie_auto.sh"
-   python3 logging/configure-servers.py --use-saved > "$stage/droprcam-servers.conf"
-   (cd "$stage" && sha256sum dropbearmulti install-server.sh operator.pub usb-telnet)
-   python3 -m http.server 8000 --bind 192.168.75.1 --directory "$stage"
-   ```
-
-2. **Camera:** Telnet in, download the binary, and make it executable:
-   ```bash
-   host_ip=192.168.75.1
-   wget -O /root/.droprcam.new "http://$host_ip:8000/droprcam" &&
-     chmod 755 /root/.droprcam.new && mv /root/.droprcam.new /root/droprcam
-   ```
-
-   Before changing the boot hook, stage SSH and the USB listener over the trusted link. Compare the four SHA-256 digests with the host output, then run the preparation command.
-
-   ```sh
-   sshstage=$(mktemp -d /tmp/droprcam-ssh.XXXXXX)
-   cd "$sshstage"
-   for f in dropbearmulti install-server.sh operator.pub usb-telnet; do wget -O "$f" "http://$host_ip:8000/$f" || break; done
-   sha256sum dropbearmulti install-server.sh operator.pub usb-telnet
-   ```
-
-   ```sh
-   chmod 755 dropbearmulti && sh install-server.sh prepare "$sshstage" && \
-     cp usb-telnet /usr/local/bin/.usb-telnet.new && chmod 755 /usr/local/bin/.usb-telnet.new && \
-     mv -f /usr/local/bin/.usb-telnet.new /usr/local/bin/usb-telnet
-   ```
-
-3. **Camera:** Install the patched `Dropcam-Rooter/ie_auto.sh` over `/mnt/dropcam/ie_auto.sh`. Leave the `wpa_supplicant` wrapper, the `sleep 3600` dummy `connect` block, and the `wlan0` watchdog loop in place. The Droprcam loop at the end of that file is already backgrounded, so `bootstrap.sh` can still bring Wi-Fi up:
-   ```bash
-   wget -O /mnt/dropcam/.ie_auto.new "http://$host_ip:8000/ie_auto.sh" &&
-     chmod 755 /mnt/dropcam/.ie_auto.new &&
-     { test -f /mnt/dropcam/ie_auto.sh.pre-droprcam || cp /mnt/dropcam/ie_auto.sh /mnt/dropcam/ie_auto.sh.pre-droprcam; } &&
-     mv /mnt/dropcam/.ie_auto.new /mnt/dropcam/ie_auto.sh
-   ```
-   Serve the prepared copy from step 1. The dummy `connect` bind-mount keeps the stock Nest client from starting and fighting the Wi-Fi setup.
-
-4. Install the server settings, update syslog startup, and install the time service from the same HTTP server, then flush and reboot the camera.
-   ```bash
-   wget -O /etc/.droprcam-servers.new "http://$host_ip:8000/droprcam-servers.conf" &&
-     mv /etc/.droprcam-servers.new /etc/droprcam-servers.conf &&
-     wget -O /tmp/configure-camera-syslog.sh "http://$host_ip:8000/logging/configure-camera-syslog.sh" &&
-     sh /tmp/configure-camera-syslog.sh &&
-     wget -O /etc/init.d/.dropcam-time.new "http://$host_ip:8000/logging/S99dropcam-time" &&
-     chmod 755 /etc/init.d/.dropcam-time.new &&
-     mv /etc/init.d/.dropcam-time.new /etc/init.d/S99dropcam-time &&
-     sync && reboot -f
-   ```
-
-5. On the host, pin the Ed25519 host key as described above, then finish the manual upgrade through the new server. Run from the repository root, using the camera’s address.
-
-   ```sh
-   ssh -o StrictHostKeyChecking=yes root@192.168.75.2 'sh -s -- retire && sync && /sbin/dropbear -V' < ssh/install-server.sh
-   ```
+If confirmation is lost, keep power connected and inspect the files and any rollback messages over USB before rebooting or retrying. Do not copy the raw Rooter hook onto an installed camera. The installer renders the Pro restart loop and access settings into the managed copy.
 
 ## Verification
 
-On the host, run `ip -4 route get 192.168.75.2`. Expect `dev usb0 src 192.168.75.1`. On the camera, `ip route get 192.168.75.1` should show `dev usb0 src 192.168.75.2`. This link carries direct management, video, and syslog to the host.
+On the host, run `ip -4 route get 192.168.75.2`. Expect `dev <host-interface> src 192.168.75.1`. On the camera, `ip route get 192.168.75.1` should show `dev usb0 src 192.168.75.2`. This link carries direct management, video, and syslog to the host.
 
 Check the recovery shell with `telnet 192.168.75.2` from the USB host. Over Wi-Fi, `telnet <camera-wifi-ip> 23` should fail while `ssh root@<camera-wifi-ip>` succeeds. On the camera, `netstat -lnt` should show a single port 23 listener at `192.168.75.2:23`.
 
 After Wi-Fi obtains a lease, check `pidof ntpd`, `date -u`, and `cat /proc/driver/rtc` in the camera shell. A `dropcam-time` syslog message records when the service saves synchronized time to the RTC.
 
-After reboot, the installer checks that port 8080 responds and that `usb-telnet` owns the only port 23 listener, at `192.168.75.2:23`. A wildcard listener or a standalone `telnetd` fails the check. On the host, decode two minutes of H.264 to check playback beyond the stock server's observed 65-second disconnect. For Wi-Fi, substitute the camera's DHCP address.
+After reboot, the installer checks for a new boot ID from the Droprcam health endpoint on port 8080 and that `usb-telnet` owns the only port 23 listener, at `192.168.75.2:23`. A wildcard listener or a standalone `telnetd` fails the check. On the host, decode two minutes of H.264 to check playback beyond the stock server's observed 65-second disconnect. For Wi-Fi, substitute the camera's DHCP address.
 
 ```sh
 timeout 160 ffmpeg -nostdin -hide_banner -stats -rtsp_transport tcp \

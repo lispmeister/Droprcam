@@ -11,7 +11,8 @@ case "${1:-}" in
     "") python3 logging/configure-servers.py
         network/setup-host-usb0.sh --auto ;;
     --build-only) ;;
-    *) echo "Usage: $0 [--build-only]" >&2; exit 2 ;;
+    --hd) ;;
+    *) echo "Usage: $0 [--build-only|--hd]" >&2; exit 2 ;;
 esac
 
 # The network installer ships this init script from the checkout.
@@ -55,17 +56,15 @@ echo "[+] Compiling droprcam binary (GOARM=5 for Ambarella A5s CPU)..."
 # Ensure we are using the isolated Go 1.20 binary
 GO_BIN="./.go1.20/bin/go"
 
-# Clean modules
-${GO_BIN} mod tidy
+# Use the committed dependency graph. Building should never edit go.mod.
+CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 "$GO_BIN" build -mod=readonly -ldflags="-s -w" -o droprcam .
 
-# Build for ARMv6 with Software Floating Point
-GOOS=linux GOARCH=arm GOARM=5 ${GO_BIN} build -ldflags="-s -w" -o droprcam
-
-ssh/build-dropbear.sh
+outputs=(droprcam)
+if [[ ${1:-} != --hd ]]; then
+    ssh/build-dropbear.sh
+    outputs+=(build/ssh/dropbearmulti build/usb-telnet)
+fi
 
 echo "[+] Build complete!"
-echo "[+] Binary size:"
-ls -lh droprcam build/ssh/dropbearmulti build/usb-telnet
-echo "=========================================="
-echo "Run ./install_to_camera.sh to deploy Droprcam, Dropbear SSH, and the NTP service."
-echo "=========================================="
+ls -lh "${outputs[@]}"
+echo "Run ./install_to_camera.sh to deploy to the camera."

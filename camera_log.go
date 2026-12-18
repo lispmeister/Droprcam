@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"time"
 )
 
 // Give native children a real file descriptor so their descendants inherit it.
@@ -40,4 +43,19 @@ func startMedia(cmd *exec.Cmd, tag string) error {
 		fmt.Fprintf(os.Stderr, "%s exited: %v (%s)\n", tag, err, cmd.ProcessState)
 	}()
 	return nil
+}
+
+// The local BusyBox log retains only errors. Keep diagnostics available
+// during a network outage without blocking the supervisor indefinitely.
+func reportFailure(format string, args ...any) {
+	message := fmt.Sprintf(format, args...)
+	if !active.framedVideo {
+		log.Print(message)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "logger", "-p", "user.err", "-t", "droprcam", message).Run(); err != nil {
+		log.Print(message)
+	}
 }

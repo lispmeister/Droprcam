@@ -35,7 +35,14 @@ awk -v target="$target" '
 sh -n "$tmp"
 if ! cmp -s "$tmp" "$bootstrap"; then
     if [ ! -e "$bootstrap.pre-droprcam-syslog" ]; then
-        cp -p "$bootstrap" "$bootstrap.pre-droprcam-syslog"
+        backup=$(mktemp "$bootstrap.backup.XXXXXX")
+        trap 'rm -f "$tmp" "$backup"' EXIT
+        cp -p "$bootstrap" "$backup"
+        cmp "$bootstrap" "$backup"
+        mv "$backup" "$bootstrap.pre-droprcam-syslog"
+    else
+        test -s "$bootstrap.pre-droprcam-syslog"
+        sh -n "$bootstrap.pre-droprcam-syslog"
     fi
     mv -f "$tmp" "$bootstrap"
 fi

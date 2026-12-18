@@ -29,6 +29,7 @@ printf '[null @ test] ' >&2
 printf 'frame=29\\nout_time_us=2000000\\nprogress=continue\\n'
 printf 'non monotonically increasing dts\\n' >&2
 printf 'out_time_us=3000000\\nprogress=continue\\n'
+printf 'frame=34\\nout_time_us=N/A\\nprogress=continue\\n'
 printf 'frame=58\\nout_time_us=35795394500\\nprogress=continue\\n'
 printf 'frame=87\\nout_time_us=-59000000\\nprogress=continue\\n'
 printf 'frame=116\\nout_time_us=-57000000\\nprogress=end\\n'
@@ -42,7 +43,7 @@ printf 'frame=116\\nout_time_us=-57000000\\nprogress=end\\n'
             self.assertIn("early EOF", reason)
             self.assertEqual(stats["frames"], 116)
             self.assertEqual(stats["media_us"], 4_000_000)
-            self.assertEqual(stats["invalid_progress"], 1)
+            self.assertEqual(stats["invalid_progress"], 2)
             self.assertEqual(stats["timestamp_jumps"], 2)
             self.assertEqual([e["message"] for k, e in events if k == "ffmpeg_warning"],
                              ["[null @ test] non monotonically increasing dts"])

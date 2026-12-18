@@ -4,13 +4,14 @@ Use `http://<camera-ip>:8080` over Wi-Fi or direct USB Ethernet. Video has its o
 
 | Method | Path | Action or response |
 |---|---|---|
+| GET | `/health` | Returns `droprcam <Linux boot UUID>` as plain text. |
 | GET | `/night_vision/on` | Moves the IR cut filter out and enables the IR LED ring. |
 | GET | `/night_vision/off` | Moves the filter in and disables the ring. |
-| GET | `/led/{color}` | Sets the status LED using the selected board's GPIO map. Color names are `blue`, `yellow`, `red`, and `white`. Use `off` to clear the channels. |
+| GET | `/led/{color}` | Sets the status LED using the selected board's GPIO map. Color names are `blue`, `yellow`, `red`, and (HD only) `white`. Unsupported colors return HTTP 400. Use `off` to clear the channels. |
 | GET | `/mic` | Streams microphone audio as `application/octet-stream` until the client disconnects. |
 | POST | `/intercom` | Plays audio from the request body and returns JSON when playback completes. Other methods return HTTP 405. |
 
-Night vision is manually controlled. The LED's visible color can vary by board. For example, a successful `GET /night_vision/on` returns HTTP 200 and `{"status":"ok","message":"Night vision enabled"}`. See the [GPIO mapping](gpios.md).
+Control requests run one at a time. HTTP 500 means a control write or state save failed. A partial hardware transition is possible. Pro v3 restores the last saved LED and night settings after a daemon restart. A cold boot still selects day mode and blue. Night vision is manually controlled. The LED's visible color can vary by board. For example, a successful `GET /night_vision/on` returns HTTP 200 and `{"status":"ok","message":"Night vision enabled"}`. See the [GPIO mapping](gpios.md).
 
 ## Audio examples
 

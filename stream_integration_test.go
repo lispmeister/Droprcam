@@ -17,6 +17,7 @@ import (
 	"github.com/bluenviron/gortsplib/v4"
 	"github.com/bluenviron/gortsplib/v4/pkg/base"
 	"github.com/bluenviron/gortsplib/v4/pkg/conn"
+	"github.com/bluenviron/gortsplib/v4/pkg/format"
 	"github.com/pion/rtp"
 )
 
@@ -170,6 +171,23 @@ func expectPicture(t *testing.T, ch <-chan *rtp.Packet, want uint32) {
 	}
 }
 
+// Begin the next picture before subscribing. net.Pipe only acknowledges its
+// first byte once the publisher has finished publishing the previous frame.
+// Hold back the rest until both viewers have completed PLAY.
+func pendingPicture(t *testing.T, conn net.Conn, ts uint32) func() {
+	t.Helper()
+	frame := firmwareFrame(ts, predicted)
+	if _, err := conn.Write(frame[:1]); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if _, err := conn.Write(frame[1:]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestPublishedStreamAcrossRolloverAndRecovery(t *testing.T) {
 	const wrap = 1 << 30
 	const step = 6006
@@ -184,26 +202,31 @@ func TestPublishedStreamAcrossRolloverAndRecovery(t *testing.T) {
 	r.unavailable(t)
 	sendFrame(t, in, wrap-3*step, idr)
 	sendFrame(t, in, wrap-2*step, predicted)
+	finish := pendingPicture(t, in, wrap-step)
 	first, a := r.viewer(t)
 	_, b := r.viewer(t)
-	for _, ts := range []uint32{wrap - step, wrap} {
-		sendFrame(t, in, ts%wrap, predicted)
-		expectPicture(t, a, ts)
-		expectPicture(t, b, ts)
-	}
+	finish()
+	expectPicture(t, a, wrap-step)
+	expectPicture(t, b, wrap-step)
+	sendFrame(t, in, 0, predicted)
+	expectPicture(t, a, wrap)
+	expectPicture(t, b, wrap)
 	first.Close()
 	sendFrame(t, in, step, predicted)
 	expectPicture(t, b, wrap+step)
 	in.Close()
-	if err := <-done; !errors.Is(err, io.EOF) {
+	// Closing a pipe during the deadline update returns ErrClosedPipe.
+	// A close during the subsequent Read returns EOF.
+	if err := <-done; !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("encoder disconnect: %v", err)
 	}
 	r.unavailable(t)
 	next, _ := r.encoder(t, 5*time.Second)
 	sendFrame(t, next, 42, sps, pps, idr)
 	sendFrame(t, next, 42+step, predicted)
+	finish = pendingPicture(t, next, 42+2*step)
 	_, after := r.viewer(t)
-	sendFrame(t, next, 42+2*step, predicted)
+	finish()
 	expectPicture(t, after, 42+2*step)
 }
 
@@ -417,5 +440,124 @@ func TestSeparatePlayConnectionClosesSessionOnEOF(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("lost PLAY connection left the session active")
+	}
+}
+
+func TestRTSPListenerFailureInterruptsEncoder(t *testing.T) {
+	var listener net.Listener
+	rig := startStreamRig(t, func(s *gortsplib.Server) {
+		listen := s.Listen
+		s.Listen = func(network, address string) (net.Listener, error) {
+			var err error
+			listener, err = listen(network, address)
+			return listener, err
+		}
+	})
+	input, writer := net.Pipe()
+	defer writer.Close()
+	defer input.Close()
+	done := make(chan error, 1)
+	go func() { done <- rig.feed.serveEncoder(rig.server, input, 10*time.Second) }()
+	writer.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := io.ReadFull(writer, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(make([]byte, 6)); err != nil {
+		t.Fatal(err)
+	}
+	sendFrame(t, writer, 0, sps, pps, idr)
+	sendFrame(t, writer, 1, predicted)
+	listener.Close()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "RTSP server stopped") {
+			t.Fatalf("listener failure lost: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("publisher outlived listener")
+	}
+}
+
+func TestFrozenPicturesDoNotResetWatchdog(t *testing.T) {
+	rig := newStreamRig(t)
+	input, done := rig.encoder(t, 250*time.Millisecond)
+	sendFrame(t, input, 100, sps, pps, idr)
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	limit := time.After(2 * time.Second)
+	for {
+		select {
+		case <-tick.C:
+			_, _ = input.Write(firmwareFrame(100, predicted))
+		case err := <-done:
+			if err == nil {
+				t.Fatal("missing watchdog error")
+			}
+			return
+		case <-limit:
+			t.Fatal("fixed timestamp kept encoder alive")
+		}
+	}
+}
+
+func TestParameterChangeUpdatesDescribe(t *testing.T) {
+	rig := newStreamRig(t)
+	input, _ := rig.encoder(t, 3*time.Second)
+	sendFrame(t, input, 100, sps, pps, idr)
+	updated := append([]byte(nil), pps...)
+	updated[0] = 0x48
+	sendFrame(t, input, 200, sps, updated, idr)
+	sendFrame(t, input, 300, predicted)
+	desc, _, err := rig.client(t).Describe(rig.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, got := desc.Medias[0].Formats[0].(*format.H264).SafeParams()
+	if !bytes.Equal(got, updated) {
+		t.Fatalf("stale PPS: %x", got)
+	}
+}
+
+func TestConcurrentUDPSetupFromSameHost(t *testing.T) {
+	udp := gortsplib.TransportUDP
+	concurrentSetup(t, "", 3*time.Second, udp, udp, udp, udp)
+}
+
+func TestSlowGStreamerSetupDoesNotBlockOtherViewers(t *testing.T) {
+	// The pinned server deliberately waits one second for each GStreamer SETUP.
+	// These clients must be able to wait concurrently.
+	concurrentSetup(t, "GStreamer/1.26", 1700*time.Millisecond,
+		gortsplib.TransportTCP, gortsplib.TransportTCP, gortsplib.TransportUDP)
+}
+
+func concurrentSetup(t *testing.T, agent string, timeout time.Duration, transports ...gortsplib.Transport) {
+	t.Helper()
+	rig := startStreamRig(t, func(s *gortsplib.Server) {
+		s.UDPRTPAddress = "127.0.0.1:8000"
+		s.UDPRTCPAddress = "127.0.0.1:8001"
+		s.ListenPacket = func(_, _ string) (net.PacketConn, error) { return net.ListenPacket("udp4", "127.0.0.1:0") }
+	})
+	input, _ := rig.encoder(t, 5*time.Second)
+	sendFrame(t, input, 100, sps, pps, idr)
+	sendFrame(t, input, 200, predicted)
+	start := make(chan struct{})
+	results := make(chan error, len(transports))
+	for i := range transports {
+		c := &gortsplib.Client{UserAgent: agent, Transport: &transports[i], ReadTimeout: timeout, WriteTimeout: 3 * time.Second}
+		if err := c.Start(rig.url.Scheme, rig.url.Host); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(c.Close)
+		desc, _, err := c.Describe(rig.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { <-start; results <- c.SetupAll(desc.BaseURL, desc.Medias) }()
+	}
+	close(start)
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
 	}
 }

@@ -23,6 +23,8 @@ import (
 // Use one local reader for every viewer so RTSP sessions never compete for frames.
 type videoFeed struct {
 	mu         sync.RWMutex
+	setupMu    sync.Mutex
+	udpSetups  map[string]*udpSetup
 	stream     *gortsplib.ServerStream
 	nextViewer atomic.Uint32
 }
@@ -99,7 +101,7 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn, pictureTime
 	}
 	var sps, pps []byte
 	var stream *gortsplib.ServerStream
-	var rtpTimestamp, previousNative uint32
+	var rtpTimestamp, previousNative, latestPicture uint32
 	defer func() {
 		f.mu.Lock()
 		f.stream = nil
@@ -141,6 +143,8 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn, pictureTime
 			}
 			rtpTimestamp = timestamp
 			previousNative = timestamp
+			latestPicture = timestamp
+			frameDeadline = time.Now().Add(pictureTimeout)
 			track.SafeSetParams(sps, pps)
 			stream = gortsplib.NewServerStream(server, &description.Session{Medias: []*description.Media{media}})
 			f.mu.Lock()
@@ -148,17 +152,21 @@ func (f *videoFeed) publish(server *gortsplib.Server, conn net.Conn, pictureTime
 			f.mu.Unlock()
 			log.Print("RTSP /stream1 ready")
 		}
-		// Metadata may keep arriving after capture stops; only picture data
-		// proves the encoder is advancing.
-		if picture {
+		next := extendEncoderTimestamp(rtpTimestamp, timestamp)
+		// Reordered pictures may regress briefly. Only advance the watchdog
+		// on a new high-water mark, including across uint32 wrap.
+		if picture && int32(next-latestPicture) > 0 {
+			latestPicture = next
 			frameDeadline = time.Now().Add(pictureTimeout)
+		}
+		if keyframe {
+			track.SafeSetParams(sps, pps)
 		}
 		packets, err := enc.Encode(au)
 		if err != nil {
 			return err
 		}
 		now := time.Now()
-		next := extendEncoderTimestamp(rtpTimestamp, timestamp)
 		if next-rtpTimestamp != timestamp-previousNative {
 			log.Printf("Encoder timestamp rollover: native %d -> %d, RTP step %d ticks",
 				previousNative, timestamp, int32(next-rtpTimestamp))
@@ -194,5 +202,24 @@ func StartStreamMuxer() error {
 		return fmt.Errorf("connect to encoder: %w", err)
 	}
 	defer conn.Close()
-	return feed.publish(server, conn, 10*time.Second)
+	return feed.serveEncoder(server, conn, 10*time.Second)
+}
+
+// A fatal listener error closes the RTSP server without interrupting
+// a healthy encoder. Join both paths so neither outlives the supervisor.
+func (f *videoFeed) serveEncoder(server *gortsplib.Server, conn net.Conn, timeout time.Duration) error {
+	listener := make(chan error, 1)
+	encoder := make(chan error, 1)
+	go func() { listener <- server.Wait() }()
+	go func() { encoder <- f.publish(server, conn, timeout) }()
+	select {
+	case err := <-listener:
+		conn.Close()
+		<-encoder
+		return fmt.Errorf("RTSP server stopped: %w", err)
+	case err := <-encoder:
+		server.Close()
+		<-listener
+		return err
+	}
 }

@@ -10,7 +10,7 @@ On the Pro v3, keep the WM8974 hardware PCM at 48 kHz for both `/mic` and `/inte
 
 ## Build and deployment
 
-Run `./setup.sh` from the repository root on Linux amd64 or arm64. It downloads **Go 1.20.14** into `.go1.20/` if needed, runs `go mod tidy`, and writes `./droprcam`. The Ambarella A5s runs Linux 2.6.38. Keep the camera target at `GOOS=linux GOARCH=arm GOARM=5` for software floating point, even when the build host is arm64.
+Run `./setup.sh` from the repository root on Linux amd64 or arm64. It downloads **Go 1.20.14** into `.go1.20/` if needed, uses the committed module graph, and writes `./droprcam`. The Ambarella A5s runs Linux 2.6.38. Keep the camera target at `GOOS=linux GOARCH=arm GOARM=5` for software floating point, even when the build host is arm64.
 
 To rebuild with the pinned toolchain already installed:
 
@@ -18,13 +18,15 @@ To rebuild with the pinned toolchain already installed:
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=5 ./.go1.20/bin/go build -ldflags="-s -w" -o droprcam .
 ```
 
-`./install_to_camera.sh` installs the binary at `/root/droprcam`, the sibling checkout's `../Dropcam-Rooter/ie_auto.sh` at `/mnt/dropcam/ie_auto.sh`, and the NTP service at `/etc/init.d/S99dropcam-time`. It checks the time script's SHA-256 before replacing it and reboots the camera. Preserve the boot hook's Wi-Fi recovery, watchdog, and daemon restart loop. The post-reboot check reaches port 8080. The optional USB syslog receiver is installed separately on the host as described in the installation guide. Verify video and NTP separately. See [the installation guide](wiki/HOWTO.md) and [the HTTP API](wiki/api.md).
+For HD, `./setup.sh --hd` builds the daemon alone. The HD installer preserves the current boot hook, adds the daemon loop if needed and uses plain reboot.
+
+On Pro v3, `./install_to_camera.sh` installs the binary at `/root/droprcam`, a rendered copy of the [Dropcam-Rooter hook at 7814ca4](https://github.com/lispmeister/Dropcam-Rooter/blob/7814ca4d1ea9ea0a68e8f2a9ca71e29d9101cc81/ie_auto.sh) from `../Dropcam-Rooter/ie_auto.sh` at `/mnt/dropcam/ie_auto.sh`, and the NTP service at `/etc/init.d/S99dropcam-time`. It checks the time script's SHA-256 before replacing it and reboots the camera. Preserve the boot hook's Wi-Fi recovery, watchdog, and daemon restart loop. The post-reboot check requires a new boot ID from `/health` on port 8080. The optional USB syslog receiver is installed separately on the host as described in the installation guide. Verify video and NTP separately. See [the installation guide](wiki/HOWTO.md) and [the HTTP API](wiki/api.md).
 
 ### SSH server
 
-Both setup modes run `ssh/build-dropbear.sh` with the ARM soft-float GCC cross toolchain. It verifies the pinned sources for Dropbear 2026.94 and musl 1.2.6 and writes `build/ssh/dropbearmulti`. Keep the static ARMv5TE build and the `openpty` configure check for interactive shells on Linux 2.6.38.
+The default and `--build-only` modes run `ssh/build-dropbear.sh` with the ARM soft-float GCC cross toolchain. It verifies the pinned sources for Dropbear 2026.94 and musl 1.2.6 and writes `build/ssh/dropbearmulti`. Keep the static ARMv5TE build and the `openpty` configure check for interactive shells on Linux 2.6.38.
 
-The installer authorizes the operator’s Ed25519 or RSA public key (`DROPRCAM_SSH_PUBKEY` overrides the default) and preserves previously authorized keys. The boot hook starts `/usr/local/bin/dropbearmulti` on port 22 with the camera’s persistent Ed25519 key. The Pro v3 on this rig has fingerprint `SHA256:TZPYG1OkKBdebc5IMeT4cQM2RLGx1Kq9pYYIXDJwtME`. Verify the fingerprint over USB when rotating identities. The installer tests public-key login after reboot before replacing the old `/sbin/dropbear` and `/bin/dropbearkey` with symlinks. When switching SSH during a stream soak, keep a separate USB management session open, test the new identity first, and restart only the SSH listener.
+The installer authorizes the operator’s Ed25519 or RSA public key (`DROPRCAM_SSH_PUBKEY` overrides the default) and preserves previously authorized keys. The boot hook starts `/usr/local/bin/dropbearmulti` on port 22 with the camera’s persistent Ed25519 key. Verify the fingerprint for each camera over USB when rotating identities. The installer tests public-key login after reboot before replacing the old `/sbin/dropbear` and `/bin/dropbearkey` with symlinks. When switching SSH during a stream soak, keep a separate USB management session open, test the new identity first, and restart only the SSH listener.
 
 ## Network on this rig
 
@@ -33,7 +35,7 @@ The installer authorizes the operator’s Ed25519 or RSA public key (`DROPRCAM_S
 | Wi-Fi (`wlan0`) | `192.168.1.78` at last check | `192.168.1.58` at last check | Normal LAN playback. Addresses are DHCP-assigned. |
 | USB Ethernet (`usb0`) | `192.168.75.1/24` | `192.168.75.2/24` | Direct management, isolated video checks, and syslog forwarding. |
 
-`./setup.sh` and `./install_to_camera.sh` provision the server's persistent NetworkManager profile `dropcam-usb0` with no default gateway. Use `./setup.sh --build-only` for cross-compilation alone. The installer preserves a sibling boot hook that already handles USB gadget recovery and adds [the camera USB setup](network/camera-usb0.sh) for older hooks. Before attributing a dropout to the camera, run `ip route get 192.168.75.2` on the server. Expect `dev usb0 src 192.168.75.1`. A `169.254.x.x` address alone leaves the camera subnet unreachable over USB. Open the camera shell with `ssh root@192.168.75.2`. For USB recovery, use `telnet 192.168.75.2`. The built `build/usb-telnet` helper binds TCP/23 to the Linux device `usb0` and that IPv4 address before passing connections to BusyBox. Preserve both bindings when changing the boot hook. Verify a USB shell, refusal on Wi-Fi port 23, and working Wi-Fi SSH after networking changes.
+`./setup.sh` and `./install_to_camera.sh` reuse a verified USB route or provision a persistent NetworkManager profile `dropcam-<interface>` with no default gateway when an attached USB gadget is explicitly selected with `DROPCAM_USB_IFACE`. The host interface can be renamed. Use `./setup.sh --build-only` for cross-compilation alone. The installer preserves a sibling boot hook that already handles USB gadget recovery and adds [the camera USB setup](network/camera-usb0.sh) for older hooks. Before attributing a dropout to the camera, run `ip route get 192.168.75.2` on the server. Expect `dev usb0 src 192.168.75.1`. A `169.254.x.x` address alone leaves the camera subnet unreachable over USB. Open the camera shell with `ssh root@192.168.75.2`. For USB recovery, use `telnet 192.168.75.2`. The built `build/usb-telnet` helper binds TCP/23 to the Linux device `usb0` and that IPv4 address before passing connections to BusyBox. Preserve both bindings when changing the boot hook. Verify a USB shell, refusal on Wi-Fi port 23, and working Wi-Fi SSH after networking changes.
 
 The stock server has closed TCP streams at about 65 seconds while the camera remained reachable over USB. When validating a fix, decode beyond that interval, check that the frame count advances, and look for decoder errors or early EOF. Compare TCP and UDP over USB first, then repeat on Wi-Fi. Record any concurrent viewers. For example, run this on the server:
 
