@@ -1,27 +1,24 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-18)
 
-- Finish the active IR pulse and deassert the strobe before supervised or signal-driven shutdown.
-- Require explicit host interface selection before writing NetworkManager profiles. Revalidate USB routing after reboot.
-- Check complete HD startup blocks before replacing the daemon. Ambiguous custom hooks stop the installation.
-- Synchronize RTSP rollover and recovery tests with actual publisher reads.
+This release restores the HD initialization sequence, isolates stalled Pro v3 viewers and adds installation and recovery checks for both profiles. The camera continues to use its existing Linux kernel.
 
-- Serialize camera controls and return HTTP 500 on write errors. Pro restores night vision and LED settings across daemon restarts within the same boot.
-- Accept renamed host USB gadgets after checking the route and address. Leave existing working connections alone.
-- Reject ambiguous supervisors and keep rolling back all destinations even when cleanup fails.
+### Upgrading
 
-- A hardware read failure stops installation and daemon startup. A successful reboot now requires a changed Linux boot ID from `/health`.
-- The Pro installer adds the supervisor when rendering the shared hook. It stages and verifies all downloads, publishes backups atomically and rolls back replacements on a handled failure.
-- Pro streaming detects stalled picture timestamps and listener failures, refreshes H.264 parameters at keyframes and serializes UDP setup only for viewers sharing an IP address. Fatal Pro errors reach the local error log. The soak test flags invalid media timestamps.
-- Pro rejects unsupported LED effects. HD retains white.
+- **HD** keeps the firmware RTSP server and default audio device. The HD build skips Pro tooling. The installer preserves the current hook, checks for a real HD startup loop and adds one only when missing. It rejects ambiguous hooks and checks the binary size before replacement.
+- **Pro v3** uses the [compatible Rooter hook](https://github.com/lispmeister/Dropcam-Rooter/blob/7814ca4d1ea9ea0a68e8f2a9ca71e29d9101cc81/ie_auto.sh). The installer stages and verifies files, preserves SSH authorizations and rolls back handled failures. Host network provisioning requires an explicit USB interface. Existing working routes are preserved and checked again after reboot.
+- A failed hardware read stops installation and daemon startup. Only hardware version 3 selects Pro. Both profiles verify a changed Linux boot ID through `/health` after reboot.
 
-- Added `./setup.sh --hd` for a daemon-only build. Both build paths use the committed Go module files.
-- The HD installer now checks for an existing HD startup loop instead of searching the boot hook for any mention of `droprcam`. Earlier shared Dropcam-Rooter hooks mention the daemon inside a Pro-only block that never runs on HD. The installer preserves that block, appends the HD loop once and uses plain `reboot`. It also preserves the earlier unconditional startup block on cameras that already have it.
-- The installer waits for a Telnet prompt and a confirmed hardware probe before making changes. A missing response stops installation. Only hardware version 3 selects Pro v3. Other reported values, including an empty value, use the HD path.
-- The temporary server exposes only staged files on the selected interface. The HD installer checks the downloaded binary size before replacement. Pro v3 verifies the daemon’s SHA-256 and installs key-only SSH, USB-only Telnet, a replacement boot hook, syslog and NTP settings, then uses `reboot -f`.
-- On the HD profile, hardware initialization matches upstream again. The separate `load_ucode` call runs, a failing `init.sh` is only a warning, and `image_server` is started. Syslog logging, the Pro RTSP publisher, and exiting when the publisher fails apply only to the Pro v3.
-- Pro v3 has been tested on hardware. Dropcam HD behavior was checked by comparing the code with upstream and by host tests, not on an HD camera.
+### Playback, controls and diagnostics
+
+- Pro v3 isolates failed TCP viewers and reports per-session queue drops. It coordinates UDP setup for clients sharing an address, refreshes H.264 parameters at keyframes and detects stalled timestamps or listener failures.
+- Both profiles serialize control requests, report write failures and finish active IR pulses before shutdown. Pro restores acknowledged settings across daemon restarts within the same boot. White remains available on HD only.
+- Pro keeps a 4 KiB local log of errors and higher priorities while forwarding all priorities to the configured receiver. The soak monitor flags invalid media timestamps.
+
+### Verification and limits
+
+Tests cover timestamp rollover, concurrent viewers, control failures, installer rollback and isolated networking. Earlier builds were tested on a Pro v3. A Wi-Fi run ended during a host USB over-current event, with the cause unconfirmed. The latest changes have been tested in isolation. Physical HD validation is outstanding. Rollback cannot guarantee recovery after power loss.
 
 ## v0.1.0 (2026-12-07)
 
